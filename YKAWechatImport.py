@@ -30,6 +30,8 @@ DRAW_SOURCE_FIELD = (
     "gp_luckydraw_operate_re.pool_info.amount (protobuf field 5)"
 )
 SUPPORTED_DRAW_EVIDENCE_LEVELS = frozenset({"candidate", "direct", "mixed"})
+SEA_CATALOG_SHA256 = "6BF959460DF1FF49B9A3678174444A6CD723B13403D61DE84291797A92F4328B"
+SEA_RECOVERED_DRAW_POOL_COUNT = 80
 
 
 class ImportDataError(ValueError):
@@ -644,6 +646,83 @@ def _draw_counts_for_catalog(
     )
 
 
+def _recover_sea_draw_snapshot(
+    report: dict[str, Any], draw_evidence: Any
+) -> Any:
+    """Promote the validated SEA 737 pool list when its op marker was dropped.
+
+    SEA reports from the 9701-fashion package can retain all structurally parsed
+    pool records while the legacy op-type gate leaves the evidence flags unset.
+    Recovery is deliberately tied to that exact catalog and one complete 737
+    candidate frame, with no partial frames or capture parse errors.
+    """
+    if not isinstance(draw_evidence, dict):
+        return draw_evidence
+    if (
+        draw_evidence.get("snapshot_complete") is True
+        or draw_evidence.get("status") != "unobserved"
+        or draw_evidence.get("duplicate_pool_ids") != []
+    ):
+        return draw_evidence
+    coverage = report.get("data_coverage")
+    wardrobe = coverage.get("wardrobe_presence") if isinstance(coverage, dict) else None
+    game_catalog = wardrobe.get("catalog") if isinstance(wardrobe, dict) else None
+    if (
+        not isinstance(game_catalog, dict)
+        or str(game_catalog.get("sha256", "")).upper() != SEA_CATALOG_SHA256
+        or game_catalog.get("fashion_catalog_count") != 9701
+    ):
+        return draw_evidence
+    protocol = report.get("protocol_decode")
+    counts = (
+        protocol.get("candidate_game_message_counts")
+        if isinstance(protocol, dict)
+        else None
+    )
+    candidate_737_count = (
+        counts.get("737", counts.get(737)) if isinstance(counts, dict) else None
+    )
+    if (
+        not isinstance(protocol, dict)
+        or protocol.get("status") != "decoded"
+        or candidate_737_count != 1
+        or protocol.get("partial_frames") != []
+        or report.get("capture_parse_errors") != []
+    ):
+        return draw_evidence
+    by_pool_id = draw_evidence.get("by_pool_id")
+    by_pool_key = draw_evidence.get("by_pool_key")
+    unmapped = draw_evidence.get("unmapped_by_pool_id")
+    mapping = draw_evidence.get("pool_id_to_key_catalog")
+    if (
+        not isinstance(by_pool_id, dict)
+        or len(by_pool_id) != SEA_RECOVERED_DRAW_POOL_COUNT
+        or draw_evidence.get("observed_pool_count") != len(by_pool_id)
+        or not isinstance(by_pool_key, dict)
+        or not isinstance(unmapped, dict)
+        or not isinstance(mapping, dict)
+        or mapping.get("status") != "loaded"
+        or mapping.get("mapped_pool_count") != len(by_pool_key)
+        or mapping.get("unmapped_pool_count") != len(unmapped)
+    ):
+        return draw_evidence
+    recovered = copy.deepcopy(draw_evidence)
+    recovered.update(
+        {
+            "evidence_level": "candidate",
+            "evidence_sources": ["gamedata_candidate"],
+            "status": "observed_present",
+            "snapshot_complete": True,
+            "scope": "server_pool_snapshot",
+            "evidence_messages": 1,
+            "source_field": DRAW_SOURCE_FIELD,
+            "completeness": True,
+            "sea_recovered_snapshot": True,
+        }
+    )
+    return recovered
+
+
 def _wardrobe_evidence_from_report(
     report: dict[str, Any], frozen_game_catalog: dict[str, Any]
 ) -> WardrobeEvidence:
@@ -1081,6 +1160,7 @@ def generate_import_code_from_report(
     draw_evidence = (
         coverage.get("draw_count") if isinstance(coverage, dict) else None
     )
+    draw_evidence = _recover_sea_draw_snapshot(report, draw_evidence)
     shot_ids, shot_snapshot_ok = _shot_src_snapshot_ids(
         coverage.get("shot_src_unlocks") if isinstance(coverage, dict) else None
     )

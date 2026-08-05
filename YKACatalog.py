@@ -15,6 +15,7 @@ from typing import Any, Iterator
 
 PACKAGE_MAGIC = bytes.fromhex("ef23ca4d")
 PACKAGE_HEADER_BYTES = 300
+SEA_PACKAGE_HEADER_BYTES = 16
 # Current 2026-07-21 package layout prepends a small v1 table before the
 # Fashion and FashionSuite BCFG streams.
 PACKAGE_LEADING_STREAMS = 1
@@ -22,6 +23,8 @@ FASHION_SCHEMA_INDEX = 3637
 FASHION_SUITE_SCHEMA_INDEX = 990
 EXPECTED_FASHION_TABLE = (9, 9530)
 EXPECTED_FASHION_SUITE_TABLE = (2, 943)
+SEA_EXPECTED_FASHION_TABLE = (9, 9701)
+SEA_EXPECTED_FASHION_SUITE_TABLE = (2, 969)
 
 FASHION_TYPE_NAMES = {
     1: "发型",
@@ -297,27 +300,123 @@ def _inflate_current_catalog_tables(raw: bytes) -> tuple[bytes, bytes, int]:
     return fashion_blob, suite_blob, package_end
 
 
+def _table_identity(blob: bytes) -> tuple[int, int, bytes]:
+    if len(blob) < 20 or blob[:2] != b"cx":
+        raise CatalogDecodeError("BCFG table has no cx header")
+    version, count, data_length, schema_length = struct.unpack_from(
+        ">HIIH", blob, 2
+    )
+    schema_end = 20 + data_length + schema_length
+    if schema_end > len(blob):
+        raise CatalogDecodeError("truncated BCFG data or schema")
+    return version, count, blob[20 + data_length : schema_end]
+
+
+def _english_fashion_score(blob: bytes) -> int:
+    """Prefer the English SEA table when the package contains three locales."""
+    data, index = _parse_table(
+        blob,
+        index_offset=FASHION_SCHEMA_INDEX,
+        expected=SEA_EXPECTED_FASHION_TABLE,
+        table_name=b"FASHION_ESSENCE",
+    )
+    score = 0
+    sampled = 0
+    for fashion_id, row in _rows(data, index):
+        name = _parse_fashion(fashion_id, row)["name"]
+        if not name:
+            continue
+        sampled += 1
+        score += sum(character.isascii() and character.isalpha() for character in name)
+        score -= sum(not character.isascii() and character.isalpha() for character in name)
+        if sampled == 32:
+            break
+    return score
+
+
+def _inflate_sea_catalog_tables(raw: bytes) -> tuple[bytes, bytes, int]:
+    """Discover the localized SEA Fashion/FashionSuite BCFG stream pair."""
+    offset = SEA_PACKAGE_HEADER_BYTES
+    fashion_candidates: list[tuple[int, bytes]] = []
+    suite_candidates: list[tuple[int, bytes, int]] = []
+
+    while offset < len(raw) and len(suite_candidates) < 3:
+        try:
+            blob, next_offset = _inflate_at(raw, offset)
+        except CatalogDecodeError as error:
+            raise CatalogDecodeError(
+                f"unable to locate SEA catalog tables before offset {offset}: {error}"
+            ) from error
+        if len(blob) < 20 or blob[:2] != b"cx":
+            offset = next_offset
+            continue
+        version, count, schema = _table_identity(blob)
+        if (version, count) == SEA_EXPECTED_FASHION_TABLE and b"FASHION_ESSENCE" in schema:
+            fashion_candidates.append((offset, blob))
+        elif (
+            (version, count) == SEA_EXPECTED_FASHION_SUITE_TABLE
+            and b"FASHION_SUITE_ESSENCE" in schema
+        ):
+            suite_candidates.append((offset, blob, next_offset))
+        offset = next_offset
+
+    pairs: list[tuple[bytes, bytes, int]] = []
+    for position, (fashion_offset, fashion_blob) in enumerate(fashion_candidates):
+        next_fashion_offset = (
+            fashion_candidates[position + 1][0]
+            if position + 1 < len(fashion_candidates)
+            else len(raw)
+        )
+        matching_suite = next(
+            (
+                (suite_blob, suite_end)
+                for suite_offset, suite_blob, suite_end in suite_candidates
+                if fashion_offset < suite_offset < next_fashion_offset
+            ),
+            None,
+        )
+        if matching_suite is not None:
+            pairs.append((fashion_blob, matching_suite[0], matching_suite[1]))
+    if not pairs:
+        raise CatalogDecodeError("SEA package contains no validated fashion table pair")
+    return max(pairs, key=lambda pair: _english_fashion_score(pair[0]))
+
+
 def load_fashion_catalog(path: Path) -> FashionCatalog:
     try:
         raw = path.read_bytes()
     except OSError as error:
         raise CatalogDecodeError(f"unable to read {path}: {error}") from error
-    if len(raw) < PACKAGE_HEADER_BYTES or raw[:4] != PACKAGE_MAGIC:
+    if len(raw) < SEA_PACKAGE_HEADER_BYTES or raw[:4] != PACKAGE_MAGIC:
         raise CatalogDecodeError("data.png has an unexpected package header")
     if int.from_bytes(raw[4:12], "little") != len(raw):
         raise CatalogDecodeError("data.png declared length does not match file size")
 
-    fashion_blob, suite_blob, suite_end = _inflate_current_catalog_tables(raw)
+    layout = "cn-current"
+    expected_fashion = EXPECTED_FASHION_TABLE
+    expected_suite = EXPECTED_FASHION_SUITE_TABLE
+    try:
+        fashion_blob, suite_blob, suite_end = _inflate_current_catalog_tables(raw)
+    except CatalogDecodeError as legacy_error:
+        try:
+            fashion_blob, suite_blob, suite_end = _inflate_sea_catalog_tables(raw)
+        except CatalogDecodeError as sea_error:
+            raise CatalogDecodeError(
+                f"catalog did not match CN or SEA layout; CN: {legacy_error}; SEA: {sea_error}"
+            ) from sea_error
+        layout = "sea-en-discovered"
+        expected_fashion = SEA_EXPECTED_FASHION_TABLE
+        expected_suite = SEA_EXPECTED_FASHION_SUITE_TABLE
     fashion_data, fashion_index = _parse_table(
         fashion_blob,
         index_offset=FASHION_SCHEMA_INDEX,
-        expected=EXPECTED_FASHION_TABLE,
+        expected=expected_fashion,
         table_name=b"FASHION_ESSENCE",
     )
     suite_data, suite_index = _parse_table(
         suite_blob,
         index_offset=FASHION_SUITE_SCHEMA_INDEX,
-        expected=EXPECTED_FASHION_SUITE_TABLE,
+        expected=expected_suite,
         table_name=b"FASHION_SUITE_ESSENCE",
     )
     entries = {
@@ -384,10 +483,11 @@ def load_fashion_catalog(path: Path) -> FashionCatalog:
             "path": str(path.resolve()),
             "sha256": hashlib.sha256(raw).hexdigest().upper(),
             "package_bytes": len(raw),
-            "fashion_table_version": EXPECTED_FASHION_TABLE[0],
+            "package_layout": layout,
+            "fashion_table_version": expected_fashion[0],
             "fashion_catalog_count": len(entries),
-            "suite_table_version": EXPECTED_FASHION_SUITE_TABLE[0],
-            "suite_catalog_count": EXPECTED_FASHION_SUITE_TABLE[1],
+            "suite_table_version": expected_suite[0],
+            "suite_catalog_count": expected_suite[1],
             "suite_item_count": suite_item_count,
             "suite_relation_count": relation_count,
             "unmatched_suite_item_count": suite_item_count - relation_count,

@@ -156,6 +156,60 @@ def test_current_catalog_layout_skips_the_leading_compressed_table(
     assert result.entries == {101: {"fashion_index": 101, "suites": []}}
 
 
+def test_sea_catalog_layout_is_selected_after_legacy_probe_fails(
+    tmp_path, monkeypatch
+):
+    package = tmp_path / "data.png"
+    raw = bytearray(catalog_module.SEA_PACKAGE_HEADER_BYTES)
+    raw[:4] = catalog_module.PACKAGE_MAGIC
+    raw[4:12] = len(raw).to_bytes(8, "little")
+    package.write_bytes(raw)
+
+    def reject_legacy(_raw):
+        raise CatalogDecodeError("legacy layout mismatch")
+
+    monkeypatch.setattr(catalog_module, "_inflate_current_catalog_tables", reject_legacy)
+    monkeypatch.setattr(
+        catalog_module,
+        "_inflate_sea_catalog_tables",
+        lambda _raw: (b"fashion", b"suite", 123),
+    )
+    parsed_tables = []
+
+    def fake_parse_table(blob, *, index_offset, expected, table_name):
+        parsed_tables.append((blob, expected))
+        return (b"rows", [(101 if blob == b"fashion" else 201, 0), (1, 1)])
+
+    monkeypatch.setattr(catalog_module, "_parse_table", fake_parse_table)
+    monkeypatch.setattr(
+        catalog_module,
+        "_parse_fashion",
+        lambda fashion_id, _row: {"fashion_index": fashion_id, "suites": []},
+    )
+    monkeypatch.setattr(
+        catalog_module,
+        "_parse_suite",
+        lambda suite_id, _row: {
+            "suite_id": suite_id,
+            "suite_name": "suite",
+            "suite_type": 1,
+            "quality": 1,
+            "icon_id": 1,
+            "main_fashion_id": 0,
+            "items": [],
+        },
+    )
+
+    result = load_fashion_catalog(package)
+
+    assert parsed_tables == [
+        (b"fashion", catalog_module.SEA_EXPECTED_FASHION_TABLE),
+        (b"suite", catalog_module.SEA_EXPECTED_FASHION_SUITE_TABLE),
+    ]
+    assert result.metadata["package_layout"] == "sea-en-discovered"
+    assert result.metadata["parsed_package_end"] == 123
+
+
 def test_pool_catalog_pins_the_current_installed_game_catalog():
     pool_catalog = json.loads(
         (ROOT / "DatAnDict" / "YKAPoolCatalog.json").read_text(encoding="utf-8")

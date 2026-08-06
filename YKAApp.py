@@ -77,6 +77,7 @@ APP_TITLE = f"{APP_NAME} {APP_VERSION} - {APP_CODENAME}"
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
 POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalog.json"
+SEA_POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalogSEA.json"
 COMPACT_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactCatalog.json"
 COMPACT_REGISTRY_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactRegistry.json"
 PROTOCOL_SPEC_PATH = RESOURCE_ROOT / "Docs" / "YKAProtocolSpec.md"
@@ -84,6 +85,25 @@ LICENSE_PATH = RESOURCE_ROOT / "LICENSE"
 SOURCE_REPOSITORY_URL = "https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer"
 LIVE_ANALYSIS_INTERVAL_SECONDS = 2.0
 LIVE_CAPTURE_STATES = frozenset({"waiting_for_game", "capturing"})
+
+
+def pool_catalog_for_report(
+    report: dict[str, Any],
+    configured_catalog: Path | dict[str, Any],
+) -> Path | dict[str, Any]:
+    """Select the SEA pool binding only for a report from that exact catalog."""
+    coverage = report.get("data_coverage")
+    wardrobe = coverage.get("wardrobe_presence") if isinstance(coverage, dict) else None
+    catalog = wardrobe.get("catalog") if isinstance(wardrobe, dict) else None
+    if isinstance(catalog, dict):
+        sha256 = str(catalog.get("sha256", "")).upper()
+        count = catalog.get("fashion_catalog_count")
+        if (
+            sha256 == "6BF959460DF1FF49B9A3678174444A6CD723B13403D61DE84291797A92F4328B"
+            and count == 9701
+        ):
+            return SEA_POOL_CATALOG_PATH
+    return configured_catalog
 
 STATE_LABELS = {
     "not_started": "未开始",
@@ -1844,10 +1864,14 @@ class ReporterApp:
                 raise ImportDataError("尚未生成最终报告，请先完成一次采集")
             target_width = int(self.target_image_width_var.get().strip())
             config_snapshot = getattr(self, "_capture_config_snapshot", None)
-            pool_catalog = (
+            configured_pool_catalog = (
                 config_snapshot.pool_catalog
                 if config_snapshot is not None
                 else POOL_CATALOG_PATH
+            )
+            pool_catalog = pool_catalog_for_report(
+                self._current_report,
+                configured_pool_catalog,
             )
             result = generate_import_code_from_report(
                 self._current_report,

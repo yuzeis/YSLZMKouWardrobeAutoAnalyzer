@@ -9,7 +9,9 @@ from YKABusiness import _analyze_photo_info, _analyze_photo_operate
 from YKAProtocol import GameMessage
 from YKAWechatImport import (
     ImportDataError,
+    SEA_CATALOG_SHA256,
     _photo_snapshot_ids,
+    _recover_sea_draw_snapshot,
     generate_import_code_from_report,
 )
 
@@ -334,6 +336,80 @@ def test_complete_737_snapshot_writes_nonzero_ordinary_draw_count(
     assert _rows_by_key(result.code)["p1"][1] == 23
     assert result.observed_draw_pool_count == 1
     assert result.unobserved_draw_count == 0
+
+
+def test_sea_complete_candidate_snapshot_recovers_legacy_evidence_flags() -> None:
+    draw = {
+        "evidence_level": "none",
+        "evidence_sources": [],
+        "status": "unobserved",
+        "by_pool_id": {str(index): index for index in range(1, 81)},
+        "by_pool_key": {"p1": 1},
+        "unmapped_by_pool_id": {str(index): index for index in range(2, 81)},
+        "observed_pool_count": 80,
+        "snapshot_complete": False,
+        "scope": "capture_only",
+        "evidence_messages": 0,
+        "source_field": None,
+        "pool_id_to_key_catalog": {
+            "status": "loaded",
+            "mapped_pool_count": 1,
+            "unmapped_pool_count": 79,
+        },
+        "duplicate_pool_ids": [],
+        "completeness": False,
+    }
+    report = {
+        "capture_parse_errors": [],
+        "protocol_decode": {
+            "status": "decoded",
+            "candidate_game_message_counts": {"737": 1},
+            "partial_frames": [],
+        },
+        "data_coverage": {
+            "wardrobe_presence": {
+                "catalog": {
+                    "sha256": SEA_CATALOG_SHA256,
+                    "fashion_catalog_count": 9701,
+                }
+            }
+        },
+    }
+
+    recovered = _recover_sea_draw_snapshot(report, draw)
+
+    assert recovered["status"] == "observed_present"
+    assert recovered["snapshot_complete"] is True
+    assert recovered["completeness"] is True
+    assert recovered["evidence_level"] == "candidate"
+    assert recovered["sea_recovered_snapshot"] is True
+
+
+def test_sea_candidate_snapshot_is_not_recovered_with_partial_frames() -> None:
+    draw = {
+        "status": "unobserved",
+        "snapshot_complete": False,
+        "duplicate_pool_ids": [],
+        "by_pool_id": {str(index): index for index in range(1, 81)},
+    }
+    report = {
+        "capture_parse_errors": [],
+        "protocol_decode": {
+            "status": "decoded",
+            "candidate_game_message_counts": {"737": 1},
+            "partial_frames": [{"command_id": 737}],
+        },
+        "data_coverage": {
+            "wardrobe_presence": {
+                "catalog": {
+                    "sha256": SEA_CATALOG_SHA256,
+                    "fashion_catalog_count": 9701,
+                }
+            }
+        },
+    }
+
+    assert _recover_sea_draw_snapshot(report, draw) is draw
 
 
 def test_in_memory_report_writes_nonzero_draw_count_without_report_file(

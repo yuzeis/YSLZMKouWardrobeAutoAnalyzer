@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 from typing import Sequence
@@ -12,6 +12,16 @@ from YKACompatibility import CompatibilityProfile, load_compatibility_profile
 MAX_TCP_SPAN = 64 * 1024 * 1024
 MAX_MPPC_OUTPUT = 64 * 1024 * 1024
 MAX_FRAME_SIZE = 64 * 1024 * 1024
+# Boundary probing is deliberately bounded: each candidate starts a fresh MPPC
+# history, so an untrusted stream must not trigger an unbounded quadratic scan.
+MAX_MPPC_BOUNDARY_CANDIDATES = 256
+MPPC_BOUNDARY_WORK_MULTIPLIER = 4
+MAX_MPPC_BOUNDARY_INPUT = MPPC_BOUNDARY_WORK_MULTIPLIER * MAX_MPPC_OUTPUT
+_RECOVERABLE_PARTIAL_TAIL_COMMAND_IDS = frozenset({786})
+UNKNOWN_PORT_CLIENT_PROBE_BYTES = 4 * 1024
+UNKNOWN_PORT_SERVER_PROBE_BYTES = 32 * 1024
+MAX_UNKNOWN_PORT_PROBE_FLOWS = 32
+MAX_UNKNOWN_PORT_PROBE_TOTAL_BYTES = 2 * 1024 * 1024
 
 
 class ProtocolDecodeError(ValueError):
@@ -55,6 +65,7 @@ class TcpFlowMetadata:
     server_port: int
     client_syn_seen: bool
     server_syn_seen: bool
+    last_payload_capture_order: int = 0
 
     @property
     def handshake_complete(self) -> bool:
@@ -73,6 +84,9 @@ class _FlowState:
     client_syn_seen: bool = False
     server_syn_seen: bool = False
     fin_directions: int = 0
+    sequence_bounds: dict[str, tuple[int, int]] = field(default_factory=dict)
+    sequence_spans: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    last_payload_capture_order: int = 0
 
     def metadata(self) -> TcpFlowMetadata:
         return TcpFlowMetadata(
@@ -83,6 +97,7 @@ class _FlowState:
             self.server_port,
             self.client_syn_seen,
             self.server_syn_seen,
+            self.last_payload_capture_order,
         )
 
 
@@ -139,6 +154,7 @@ class DecodedServerStream:
     partial_frame: PartialCompactFrame | None
     decode_error: str | None
     mppc_block_boundaries: tuple[MPPCBlockBoundary, ...] = ()
+    recoverable_trailing_truncation: bool = False
 
 
 @dataclass(frozen=True)
@@ -180,13 +196,17 @@ class ProtobufParseResult:
 
 
 class _BitReader:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, bit_limit: int | None = None) -> None:
         self.data = data
         self.position = 0
+        self.bit_limit = bit_limit
 
     @property
     def remaining(self) -> int:
-        return len(self.data) * 8 - self.position
+        total = len(self.data) * 8
+        if self.bit_limit is not None:
+            total = min(total, self.bit_limit)
+        return total - self.position
 
     def take(self, count: int) -> int:
         if count < 0 or self.remaining < count:
@@ -223,6 +243,7 @@ def _read_capture_segments(
     try:
         from scapy.layers.inet import IP, TCP, UDP  # type: ignore[import-untyped]
         from scapy.layers.inet6 import IPv6  # type: ignore[import-untyped]
+        from scapy.packet import Padding  # type: ignore[import-untyped]
         from scapy.utils import PcapReader  # type: ignore[import-untyped]
     except ImportError as error:
         raise ProtocolDecodeError("Scapy is required for offline capture analysis") from error
@@ -232,10 +253,101 @@ def _read_capture_segments(
     client_segments: list[TcpSegment] = []
     protocol_counts: Counter[str] = Counter()
     active_streams: dict[tuple[int, str, int, str, int], _FlowState] = {}
+    retired_streams: dict[tuple[int, str, int, str, int], list[_FlowState]] = defaultdict(list)
     flows: dict[int, _FlowState] = {}
     sequence_anchors: dict[tuple[int, str], int] = {}
     next_stream_id = 0
     capture_order = 0
+
+    def tcp_payload_bytes(packet: object, network: object, tcp: object) -> bytes:
+        """Return TCP data without link-layer padding exposed by Scapy."""
+        payload = bytes(tcp.payload)
+        expected_length: int | None = None
+        tcp_header_length = int(tcp.dataofs or 0) * 4
+        if tcp_header_length < 20:
+            raise ProtocolDecodeError("invalid TCP header length")
+        if IP in packet:
+            ip_header_length = int(network.ihl or 0) * 4
+            ip_total_length = int(network.len or 0)
+            if ip_header_length < 20:
+                raise ProtocolDecodeError("invalid IPv4 header length")
+            if ip_total_length < ip_header_length + tcp_header_length:
+                raise ProtocolDecodeError("IPv4 length is shorter than TCP headers")
+            expected_length = (
+                ip_total_length - ip_header_length - tcp_header_length
+            )
+        elif IPv6 in packet:
+            ipv6_payload_length = int(network.plen or 0)
+            # IPv6 extension headers sit between the fixed IPv6 header and
+            # TCP. Their serialized size is the prefix before the TCP layer.
+            extension_length = max(
+                0,
+                len(bytes(network.payload)) - len(bytes(tcp)),
+            )
+            if ipv6_payload_length < extension_length + tcp_header_length:
+                raise ProtocolDecodeError("IPv6 length is shorter than TCP headers")
+            expected_length = (
+                ipv6_payload_length - extension_length - tcp_header_length
+            )
+
+        if expected_length is not None:
+            if expected_length > len(payload):
+                raise ProtocolDecodeError(
+                    "captured TCP payload is shorter than the IP length"
+                )
+            return payload[:expected_length]
+
+        padding = packet.getlayer(Padding)
+        if padding is not None:
+            trailing = bytes(padding)
+            if trailing and payload.endswith(trailing):
+                return payload[: -len(trailing)]
+        return payload
+
+    def sequence_candidate(
+        flow: _FlowState,
+        direction: str,
+        raw_sequence: int,
+    ) -> int | None:
+        bounds = flow.sequence_bounds.get(direction)
+        if bounds is None:
+            return None
+        start, _end = bounds
+        base = (start // 0x100000000) * 0x100000000
+        candidates = (base + raw_sequence, base + raw_sequence - 0x100000000, base + raw_sequence + 0x100000000)
+        return min(candidates, key=lambda value: abs(value - start))
+
+    def matches_retired(
+        flow: _FlowState,
+        direction: str,
+        raw_sequence: int,
+        has_syn: bool,
+        payload_length: int,
+    ) -> bool:
+        """Return true only when a retired span fully contains the packet."""
+        candidate = sequence_candidate(flow, direction, raw_sequence)
+        if candidate is None or has_syn:
+            return False
+        packet_end = candidate + max(1, payload_length)
+        return any(
+            span_start <= candidate and packet_end <= span_end
+            for span_start, span_end in flow.sequence_spans.get(direction, ())
+        )
+
+    def overlaps_known_payload(
+        flow: _FlowState,
+        direction: str,
+        raw_sequence: int,
+        payload_length: int,
+    ) -> bool:
+        candidate = sequence_candidate(flow, direction, raw_sequence)
+        if candidate is None:
+            return False
+        packet_end = candidate + max(1, payload_length)
+        return any(
+            candidate < span_end and packet_end > span_start
+            for span_start, span_end in flow.sequence_spans.get(direction, ())
+        )
 
     for pcap in pcaps:
         try:
@@ -291,6 +403,83 @@ def _read_capture_segments(
                     flow = active_streams.get(reverse)
                     direction = "server"
 
+                # A delayed packet from a closed generation can arrive after a
+                # new connection has reused the same four-tuple. Route it back
+                # to the retired generation when its sequence is in the range
+                # already observed for that direction.
+                try:
+                    payload = tcp_payload_bytes(packet, network, tcp)
+                except ProtocolDecodeError:
+                    protocol_counts["MalformedTCP"] += 1
+                    continue
+                retired_connections = (
+                    (forward, "client"),
+                    (reverse, "server"),
+                )
+                retired_match = False
+                for retired_connection, retired_direction in retired_connections:
+                    # A packet arriving after a fully closed tuple has no
+                    # reliable generation marker. Treat that first packet as
+                    # the new capture generation; only divert old packets
+                    # once a replacement flow is already active.
+                    if (
+                        flow is None
+                        or retired_direction != direction
+                        or not flow.sequence_spans.get(direction)
+                        or overlaps_known_payload(
+                            flow,
+                            direction,
+                            raw_sequence,
+                            len(payload),
+                        )
+                    ):
+                        continue
+                    for retired in reversed(retired_streams.get(retired_connection, ())):
+                        if matches_retired(
+                            retired,
+                            retired_direction,
+                            raw_sequence,
+                            starts_connection,
+                            len(payload),
+                        ):
+                            flow = retired
+                            direction = retired_direction
+                            retired_match = True
+                            break
+                    if retired_match:
+                        break
+
+                if (
+                    not starts_connection
+                    and not retired_match
+                    and flow is not None
+                    and payload
+                ):
+                    direction_bit = 1 if direction == "server" else 2
+                    if (
+                        flow.fin_directions & direction_bit
+                        and not matches_retired(
+                            flow,
+                            direction,
+                            raw_sequence,
+                            False,
+                            len(payload),
+                        )
+                    ):
+                        if flow not in retired_streams[flow.connection]:
+                            retired_streams[flow.connection].append(flow)
+                        flow = _FlowState(
+                            stream_id=next_stream_id,
+                            connection=flow.connection,
+                            client_ip=flow.client_ip,
+                            client_port=flow.client_port,
+                            server_ip=flow.server_ip,
+                            server_port=flow.server_port,
+                        )
+                        next_stream_id += 1
+                        active_streams[flow.connection] = flow
+                        flows[flow.stream_id] = flow
+
                 if starts_connection:
                     flow = active_streams.get(forward)
                     if (
@@ -298,6 +487,11 @@ def _read_capture_segments(
                         or flow.client_syn_sequence != raw_sequence
                         or flow.fin_directions
                     ):
+                        if (
+                            flow is not None
+                            and flow not in retired_streams[flow.connection]
+                        ):
+                            retired_streams[flow.connection].append(flow)
                         flow = _FlowState(
                             stream_id=next_stream_id,
                             connection=forward,
@@ -313,7 +507,23 @@ def _read_capture_segments(
                     flow.client_syn_sequence = raw_sequence
                     flow.client_syn_seen = True
                 elif flow is None:
-                    if profile.is_known_service_port(destination_port):
+                    if retired_streams.get(forward):
+                        direction = "client"
+                        connection = forward
+                        retired = retired_streams[forward][-1]
+                        client_ip = retired.client_ip
+                        client_port = retired.client_port
+                        server_ip = retired.server_ip
+                        server_port = retired.server_port
+                    elif retired_streams.get(reverse):
+                        direction = "server"
+                        connection = reverse
+                        retired = retired_streams[reverse][-1]
+                        client_ip = retired.client_ip
+                        client_port = retired.client_port
+                        server_ip = retired.server_ip
+                        server_port = retired.server_port
+                    elif profile.is_known_service_port(destination_port):
                         direction = "client"
                         connection = forward
                         client_ip = source_ip
@@ -363,8 +573,11 @@ def _read_capture_segments(
                         )
                     )
 
-                payload = bytes(tcp.payload)
                 if payload:
+                    flow.last_payload_capture_order = max(
+                        flow.last_payload_capture_order,
+                        capture_order,
+                    )
                     anchor_key = (flow.stream_id, direction)
                     anchor = sequence_anchors.get(anchor_key)
                     if anchor is None:
@@ -384,6 +597,15 @@ def _read_capture_segments(
                         anchor if anchor is not None else sequence,
                         sequence + len(payload),
                     )
+                    previous_bounds = flow.sequence_bounds.get(direction)
+                    payload_end = sequence + len(payload)
+                    flow.sequence_bounds[direction] = (
+                        min(previous_bounds[0], sequence) if previous_bounds else sequence,
+                        max(previous_bounds[1], payload_end) if previous_bounds else payload_end,
+                    )
+                    flow.sequence_spans.setdefault(direction, []).append(
+                        (sequence, payload_end)
+                    )
                     segment = TcpSegment(
                         flow.stream_id,
                         sequence,
@@ -394,15 +616,15 @@ def _read_capture_segments(
                         server_segments.append(segment)
                     else:
                         client_segments.append(segment)
-                if flags & 0x04:
-                    active_streams.pop(flow.connection, None)
-                elif flags & 0x01:
+                if flags & 0x05:
                     direction_bit = 1 if direction == "server" else 2
                     finished = flow.fin_directions | direction_bit
+                    flow.fin_directions = finished
+                    if flow not in retired_streams[flow.connection]:
+                        retired_streams[flow.connection].append(flow)
                     if finished == 3:
-                        active_streams.pop(flow.connection, None)
-                    else:
-                        flow.fin_directions = finished
+                        if active_streams.get(flow.connection) is flow:
+                            active_streams.pop(flow.connection, None)
         except (OSError, ValueError) as error:
             raise ProtocolDecodeError(f"Scapy failed while reading {pcap.name}: {error}") from error
         finally:
@@ -523,9 +745,31 @@ def reassemble_client_streams(pcap: Path) -> tuple[TcpReassembly, ...]:
 
 
 def decompress_mppc(
-    data: bytes, *, output_limit: int = MAX_MPPC_OUTPUT
+    data: bytes,
+    *,
+    output_limit: int = MAX_MPPC_OUTPUT,
+    bit_limit: int | None = None,
 ) -> MPPCResult:
-    reader = _BitReader(data)
+    if len(data) > MAX_TCP_SPAN:
+        raise ProtocolDecodeError("MPPC input exceeds the 64 MiB limit")
+    if (
+        not isinstance(output_limit, int)
+        or isinstance(output_limit, bool)
+        or not 0 <= output_limit <= MAX_MPPC_OUTPUT
+    ):
+        raise ProtocolDecodeError(
+            f"MPPC output limit must be between 0 and {MAX_MPPC_OUTPUT} bytes"
+        )
+    if (
+        bit_limit is not None
+        and (
+            not isinstance(bit_limit, int)
+            or isinstance(bit_limit, bool)
+            or bit_limit < 0
+        )
+    ):
+        raise ProtocolDecodeError("MPPC bit limit must be a non-negative integer")
+    reader = _BitReader(data, bit_limit=bit_limit)
     history = bytearray()
     emitted = 0
     output = bytearray()
@@ -624,7 +868,14 @@ def decompress_mppc(
                 history.append(history[-offset])
             check_output_limit()
     except EOFError:
-        error = "truncated MPPC symbol"
+        if (
+            bit_limit is not None
+            and (reader.position >= bit_limit or reader.remaining <= 0)
+            and bit_limit < len(data) * 8
+        ):
+            error = "MPPC boundary work budget exceeded"
+        else:
+            error = "truncated MPPC symbol"
     except ProtocolDecodeError as decode_error:
         error = str(decode_error)
 
@@ -738,13 +989,108 @@ def _plaintext_boundaries(data: bytes) -> tuple[tuple[int, int], ...]:
     return tuple(boundaries)
 
 
+def _is_business_opcode(profile: CompatibilityProfile | None, command_id: int) -> bool:
+    return bool(
+        profile
+        and any(command_id in opcodes for opcodes in profile.business_opcodes.values())
+    )
+
+
+def _partial_wrapper_command_id(partial: PartialCompactFrame) -> int | None:
+    """Decode a wrapper's little-endian command id only when its envelope is complete."""
+    try:
+        inner_length, inner_offset = read_compact_uint(partial.payload, 0)
+    except (EOFError, ProtocolDecodeError):
+        return None
+    if (
+        inner_length < 2
+        or inner_offset + inner_length != partial.declared_length
+        or len(partial.payload) < inner_offset + 2
+    ):
+        return None
+    return partial.payload[inner_offset] | (partial.payload[inner_offset + 1] << 8)
+
+
+def _is_recoverable_mppc_tail(
+    parsed: FrameParseResult,
+    mppc: MPPCResult,
+    profile: CompatibilityProfile | None,
+) -> bool:
+    """Match rc4's fail-closed MPPC tail recovery rules."""
+    if parsed.error is not None:
+        return False
+    if parsed.partial is None:
+        return parsed.consumed == len(mppc.data)
+    if profile is None:
+        return False
+    partial = parsed.partial
+    if partial.type_id not in profile.server_business_wrapper_type_ids:
+        return False
+    if _is_business_opcode(profile, partial.type_id):
+        return False
+    command_id = _partial_wrapper_command_id(partial)
+    return (
+        command_id in _RECOVERABLE_PARTIAL_TAIL_COMMAND_IDS
+        and not _is_business_opcode(profile, command_id)
+    )
+
+
+def _tcp_integrity_error(reassembly: TcpReassembly) -> str:
+    problems = []
+    if reassembly.gap_bytes:
+        problems.append(f"{reassembly.gap_bytes} missing bytes")
+    if reassembly.conflict_bytes:
+        problems.append(f"{reassembly.conflict_bytes} conflicting bytes")
+    return "TCP stream has " + " and ".join(problems)
+
+
+def _contiguous_prefix_reassembly(
+    reassembly: TcpReassembly,
+) -> TcpReassembly | None:
+    """Return captured bytes before the first gap, never bytes after it."""
+    if not reassembly.gap_bytes or reassembly.conflict_bytes:
+        return None
+    covered_end = 0
+    prefix_spans: list[TcpSegmentSpan] = []
+    for span in sorted(
+        reassembly.segment_spans,
+        key=lambda item: (item.start, item.end, item.capture_order),
+    ):
+        if span.start > covered_end:
+            break
+        if span.end > covered_end:
+            covered_end = span.end
+        prefix_spans.append(span)
+    if covered_end <= 0 or covered_end >= len(reassembly.payload):
+        return None
+    return replace(
+        reassembly,
+        payload=reassembly.payload[:covered_end],
+        gap_bytes=0,
+        conflict_bytes=0,
+        segment_spans=tuple(prefix_spans),
+    )
+
+
 def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfile | None = None) -> DecodedServerStream:
     if reassembly.gap_bytes or reassembly.conflict_bytes:
-        problems = []
-        if reassembly.gap_bytes:
-            problems.append(f"{reassembly.gap_bytes} missing bytes")
-        if reassembly.conflict_bytes:
-            problems.append(f"{reassembly.conflict_bytes} conflicting bytes")
+        integrity_error = _tcp_integrity_error(reassembly)
+        prefix = _contiguous_prefix_reassembly(reassembly)
+        if prefix is not None:
+            decoded_prefix = decode_server_stream(prefix, profile)
+            if decoded_prefix.frames:
+                prefix_error = (
+                    f"{integrity_error} after {len(prefix.payload)}-byte "
+                    "contiguous prefix; decoded only that prefix"
+                )
+                if decoded_prefix.decode_error:
+                    prefix_error += f"; {decoded_prefix.decode_error}"
+                return replace(
+                    decoded_prefix,
+                    reassembly=reassembly,
+                    decode_error=prefix_error,
+                    recoverable_trailing_truncation=False,
+                )
         return DecodedServerStream(
             reassembly=reassembly,
             transport_mode="unresolved",
@@ -754,7 +1100,7 @@ def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfil
             mppc_blocks=0,
             frames=(),
             partial_frame=None,
-            decode_error="TCP stream has " + " and ".join(problems),
+            decode_error=integrity_error,
         )
 
     whole_plaintext = parse_compact_frames(
@@ -813,11 +1159,35 @@ def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfil
                 ]
             ),
         )
+    boundary_input_budget = min(
+        MAX_MPPC_BOUNDARY_INPUT * 8,
+        len(reassembly.payload) * MPPC_BOUNDARY_WORK_MULTIPLIER * 8,
+    )
+    boundary_input_bits = 0
+    boundary_attempts = 0
+    boundary_budget_exceeded = False
     for boundary in candidate_boundaries:
         if boundary >= len(reassembly.payload):
             continue
-        mppc = decompress_mppc(reassembly.payload[boundary:])
-        if mppc.error or mppc.block_count == 0:
+        if (
+            boundary_attempts >= MAX_MPPC_BOUNDARY_CANDIDATES
+            or boundary_input_bits >= boundary_input_budget
+        ):
+            boundary_budget_exceeded = True
+            break
+        boundary_attempts += 1
+        remaining_budget = boundary_input_budget - boundary_input_bits
+        mppc = decompress_mppc(
+            reassembly.payload[boundary:], bit_limit=remaining_budget
+        )
+        boundary_input_bits += mppc.bits_consumed
+        if mppc.error == "MPPC boundary work budget exceeded":
+            boundary_budget_exceeded = True
+            break
+        if (
+            (mppc.error is not None and mppc.error != "truncated MPPC symbol")
+            or mppc.block_count == 0
+        ):
             continue
         parsed = parse_compact_frames(mppc.data, transport="mppc")
         if parsed.error or not parsed.frames:
@@ -833,6 +1203,19 @@ def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfil
         )
         if best is None or score > best[0]:
             best = (score, boundary, mppc, parsed)
+
+    if boundary_budget_exceeded:
+        return DecodedServerStream(
+            reassembly=reassembly,
+            transport_mode="unresolved",
+            plaintext_bytes=0,
+            compressed_bytes=0,
+            decompressed_bytes=0,
+            mppc_blocks=0,
+            frames=(),
+            partial_frame=None,
+            decode_error="MPPC boundary candidate budget exceeded",
+        )
 
     if best is None:
         confident_plaintext = bool(whole_plaintext.frames) and whole_plaintext.frames[0].type_id >= 0
@@ -867,6 +1250,20 @@ def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfil
     decode_error = plaintext.error
     if plaintext.partial:
         decode_error = "security boundary interrupts a plaintext frame"
+    if decode_error is None and mppc.error is not None:
+        decode_error = mppc.error
+    if (
+        decode_error is None
+        and (compressed_frames.partial is not None
+             or compressed_frames.consumed != len(mppc.data))
+    ):
+        decode_error = "MPPC output ends in an incomplete compact frame"
+    recoverable_trailing_truncation = (
+        mppc.error == "truncated MPPC symbol"
+        and mppc.block_count > 0
+        and bool(compressed_frames.frames)
+        and _is_recoverable_mppc_tail(compressed_frames, mppc, profile)
+    )
     return DecodedServerStream(
         reassembly=reassembly,
         transport_mode="plaintext+mppc",
@@ -878,6 +1275,7 @@ def decode_server_stream(reassembly: TcpReassembly, profile: CompatibilityProfil
         partial_frame=compressed_frames.partial,
         decode_error=decode_error,
         mppc_block_boundaries=mppc.block_boundaries,
+        recoverable_trailing_truncation=recoverable_trailing_truncation,
     )
 
 
@@ -887,12 +1285,29 @@ def decode_server_capture(pcap: Path) -> tuple[DecodedServerStream, ...]:
 
 def decode_client_stream(reassembly: TcpReassembly) -> DecodedClientStream:
     if reassembly.gap_bytes or reassembly.conflict_bytes:
-        problems = []
-        if reassembly.gap_bytes:
-            problems.append(f"{reassembly.gap_bytes} missing bytes")
-        if reassembly.conflict_bytes:
-            problems.append(f"{reassembly.conflict_bytes} conflicting bytes")
-        return DecodedClientStream(reassembly, "unresolved", (), None, "TCP stream has " + " and ".join(problems))
+        integrity_error = _tcp_integrity_error(reassembly)
+        prefix = _contiguous_prefix_reassembly(reassembly)
+        if prefix is not None:
+            decoded_prefix = decode_client_stream(prefix)
+            if decoded_prefix.frames:
+                prefix_error = (
+                    f"{integrity_error} after {len(prefix.payload)}-byte "
+                    "contiguous prefix; decoded only that prefix"
+                )
+                if decoded_prefix.decode_error:
+                    prefix_error += f"; {decoded_prefix.decode_error}"
+                return replace(
+                    decoded_prefix,
+                    reassembly=reassembly,
+                    decode_error=prefix_error,
+                )
+        return DecodedClientStream(
+            reassembly,
+            "unresolved",
+            (),
+            None,
+            integrity_error,
+        )
     parsed = parse_compact_frames(reassembly.payload, transport="plaintext")
     return DecodedClientStream(
         reassembly,
@@ -1010,6 +1425,189 @@ def _looks_like_content_business(frames: Sequence[CompactFrame]) -> bool:
     return False
 
 
+def _looks_like_content_wardrobe(
+    frames: Sequence[CompactFrame],
+    profile: CompatibilityProfile,
+) -> bool:
+    """Require a complete wardrobe-shaped protobuf, not generic compact traffic."""
+    wardrobe_opcodes = profile.business_opcodes.get("fashion_info", frozenset())
+    for frame in frames:
+        payloads: list[tuple[bytes, bool]] = [
+            (frame.payload, frame.type_id in wardrobe_opcodes)
+        ]
+        try:
+            length, offset = read_compact_uint(frame.payload, 0)
+            if length >= 2 and offset + length == len(frame.payload):
+                command_id = int.from_bytes(
+                    frame.payload[offset : offset + 2],
+                    "little",
+                )
+                payloads.append(
+                    (
+                        frame.payload[offset + 2 : offset + length],
+                        command_id in wardrobe_opcodes,
+                    )
+                )
+        except (EOFError, ProtocolDecodeError):
+            pass
+        for payload, configured_wardrobe in payloads:
+            parsed = parse_protobuf(payload)
+            if not parsed.complete:
+                continue
+            cursors = protobuf_varints(parsed, 32)
+            details = protobuf_bytes(parsed, 2) or protobuf_bytes(parsed, 4)
+            if (
+                cursors
+                and (
+                    configured_wardrobe
+                    or (
+                        details
+                        and all(
+                            (nested := parse_protobuf(item)).complete
+                            and bool(protobuf_varints(nested, 1))
+                            and protobuf_varints(nested, 1)[0] > 0
+                            for item in details
+                        )
+                    )
+                )
+            ):
+                return True
+    return False
+
+
+def _has_configured_business_wrapper(
+    frames: Sequence[CompactFrame],
+    profile: CompatibilityProfile,
+) -> bool:
+    for frame in frames:
+        if frame.type_id not in profile.server_business_wrapper_type_ids:
+            continue
+        try:
+            length, offset = read_compact_uint(frame.payload, 0)
+        except (EOFError, ProtocolDecodeError):
+            continue
+        if length >= 2 and offset + length == len(frame.payload):
+            return True
+    return False
+
+
+def _select_unknown_port_probe_streams(
+    flows: dict[int, TcpFlowMetadata],
+    profile: CompatibilityProfile,
+    server_reassemblies: dict[int, TcpReassembly],
+    client_reassemblies: dict[int, TcpReassembly],
+    server_errors: dict[int, str],
+    client_errors: dict[int, str],
+) -> frozenset[int]:
+    """Reserve the bounded content-probe budget for the newest flows first."""
+    candidates = sorted(
+        (
+            flow
+            for flow in flows.values()
+            if not profile.is_known_service_port(flow.server_port)
+            and flow.stream_id not in server_errors
+            and flow.stream_id not in client_errors
+            and (
+                bool(server_reassemblies.get(flow.stream_id, None))
+                or bool(client_reassemblies.get(flow.stream_id, None))
+            )
+        ),
+        key=lambda flow: (
+            flow.last_payload_capture_order,
+            flow.stream_id,
+        ),
+        reverse=True,
+    )
+    selected: set[int] = set()
+    total_bytes = 0
+    for flow in candidates:
+        if len(selected) >= MAX_UNKNOWN_PORT_PROBE_FLOWS:
+            break
+        server = server_reassemblies.get(flow.stream_id)
+        client = client_reassemblies.get(flow.stream_id)
+        probe_bytes = min(
+            len(server.payload) if server is not None else 0,
+            UNKNOWN_PORT_SERVER_PROBE_BYTES,
+        ) + min(
+            len(client.payload) if client is not None else 0,
+            UNKNOWN_PORT_CLIENT_PROBE_BYTES,
+        )
+        if (
+            probe_bytes <= 0
+            or total_bytes > MAX_UNKNOWN_PORT_PROBE_TOTAL_BYTES - probe_bytes
+        ):
+            continue
+        selected.add(flow.stream_id)
+        total_bytes += probe_bytes
+    return frozenset(selected)
+
+
+def _unknown_port_probe(
+    flow: TcpFlowMetadata,
+    profile: CompatibilityProfile,
+    server_reassembly: TcpReassembly | None,
+    client_reassembly: TcpReassembly | None,
+) -> bool:
+    """Perform a bounded structural probe before a full unknown-port decode."""
+    if not flow.handshake_complete or server_reassembly is None:
+        return False
+    server_prefix_reassembly = replace(
+        server_reassembly,
+        payload=server_reassembly.payload[:UNKNOWN_PORT_SERVER_PROBE_BYTES],
+    )
+    server = decode_server_stream(server_prefix_reassembly, profile)
+    client = None
+    if client_reassembly is not None:
+        client = decode_client_stream(
+            replace(
+                client_reassembly,
+                payload=client_reassembly.payload[:UNKNOWN_PORT_CLIENT_PROBE_BYTES],
+            )
+        )
+    if (
+        client is not None
+        and _has_frame_type(client.frames, profile.client_authentication_type_ids)
+        and _has_frame_type(server.frames, profile.server_handshake_type_ids)
+    ):
+        return True
+    if _has_configured_business_wrapper(server.frames, profile):
+        return True
+    if _looks_like_content_business(server.frames):
+        return True
+
+    partial = server.partial_frame
+    wardrobe_opcodes = profile.business_opcodes.get("fashion_info", frozenset())
+    if (
+        partial is not None
+        and _has_frame_type(server.frames, profile.server_handshake_type_ids)
+        and (
+            partial.type_id in profile.server_business_wrapper_type_ids
+            or partial.type_id in wardrobe_opcodes
+        )
+    ):
+        return True
+
+    server_prefix = server_prefix_reassembly.payload
+    raw_plaintext = parse_compact_frames(
+        server_prefix,
+        transport="plaintext-content-probe",
+    )
+    if (
+        raw_plaintext.error is None
+        and raw_plaintext.partial is not None
+        and raw_plaintext.partial.declared_length
+        <= len(server_reassembly.payload) - raw_plaintext.partial.offset
+    ):
+        return True
+    if raw_plaintext.error is None and _looks_like_content_business(
+        raw_plaintext.frames
+    ):
+        return True
+    return len(server.frames) >= 2 or (
+        bool(server.frames) and partial is not None
+    )
+
+
 def decode_capture_set(
     pcaps: Sequence[Path],
     profile: CompatibilityProfile | None = None,
@@ -1027,6 +1625,14 @@ def decode_capture_set(
     client_reassemblies, client_errors = _reassemble_by_stream(client_segments)
     selected_server: list[DecodedServerStream] = []
     selected_client: list[DecodedClientStream] = []
+    unknown_probe_streams = _select_unknown_port_probe_streams(
+        flows,
+        profile,
+        server_reassemblies,
+        client_reassemblies,
+        server_errors,
+        client_errors,
+    )
 
     for stream_id, flow in sorted(flows.items()):
         known_port = profile.is_known_service_port(flow.server_port)
@@ -1037,6 +1643,14 @@ def decode_capture_set(
             )
         if stream_error:
             continue
+        if not known_port:
+            if stream_id not in unknown_probe_streams or not _unknown_port_probe(
+                flow,
+                profile,
+                server_reassemblies.get(stream_id),
+                client_reassemblies.get(stream_id),
+            ):
+                continue
 
         server = (
             decode_server_stream(server_reassemblies[stream_id], profile)
@@ -1054,17 +1668,19 @@ def decode_capture_set(
             and _has_frame_type(server.frames, profile.server_handshake_type_ids)
         )
         content_signature_match = bool(
-            client is not None and server is not None
-            and _looks_like_content_auth(client.frames)
-            and _looks_like_content_business(server.frames)
+            server is not None
+            and _looks_like_content_wardrobe(server.frames, profile)
+        )
+        recoverable_server_tail = bool(
+            server is not None and server.recoverable_trailing_truncation
         )
         protocol_match = bool(
             flow.handshake_complete
             and server is not None
             and client is not None
-            and server.decode_error is None
+            and (server.decode_error is None or recoverable_server_tail)
             and client.decode_error is None
-            and server.partial_frame is None
+            and (server.partial_frame is None or recoverable_server_tail)
             and client.partial_frame is None
             and (profile_signature_match or content_signature_match)
         )
@@ -1161,11 +1777,16 @@ def iter_game_messages(
 def read_protobuf_varint(data: bytes, offset: int) -> tuple[int, int]:
     value = 0
     shift = 0
-    for _ in range(10):
+    for index in range(10):
         if offset >= len(data):
             raise EOFError("truncated protobuf varint")
         byte = data[offset]
         offset += 1
+        # A uint64 varint may use at most one payload bit in its tenth byte.
+        # Check this before shifting so malformed ten-byte values are reported
+        # as an overflow instead of being silently truncated.
+        if index == 9 and (byte & 0x7F) > 1:
+            raise ProtocolDecodeError("protobuf varint exceeds uint64")
         value |= (byte & 0x7F) << shift
         if byte < 0x80:
             return value, offset

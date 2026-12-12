@@ -7,9 +7,13 @@ import pytest
 
 from YKAProtocol import (
     CompactFrame,
+    MAX_MPPC_OUTPUT,
+    ProtocolDecodeError,
     TcpReassembly,
     TcpSegmentSpan,
     decompress_mppc,
+    parse_protobuf,
+    read_protobuf_varint,
 )
 from YKAReplay import (
     DEFAULT_PROFILE_PATH,
@@ -42,6 +46,27 @@ def _field_bytes(number: int, value: bytes) -> bytes:
         + _varint(len(value))
         + value
     )
+
+
+def test_protobuf_uint64_varint_boundaries_and_overflow() -> None:
+    for value in (0, 1, 127, 128, 2**63, 2**64 - 1):
+        encoded = _varint(value)
+        decoded, consumed = read_protobuf_varint(encoded, 0)
+        assert decoded == value
+        assert consumed == len(encoded)
+
+    overflow = b"\x80" * 9 + b"\x02"
+    with pytest.raises(ProtocolDecodeError, match="protobuf varint exceeds uint64"):
+        read_protobuf_varint(overflow, 0)
+
+    parsed = parse_protobuf(b"\x08\x07\x10" + overflow)
+    assert parsed.complete is False
+    assert parsed.error == "protobuf varint exceeds uint64"
+    assert len(parsed.fields) == 1
+    assert parsed.fields[0].number == 1
+    assert parsed.fields[0].wire_type == 0
+    assert parsed.fields[0].value == 7
+    assert parsed.consumed == 3
 
 
 def _synthetic_trace() -> dict[str, object]:
@@ -229,6 +254,8 @@ def test_mppc_boundaries_include_terminator_padding() -> None:
         (boundary.compressed_end, boundary.decompressed_end)
         for boundary in decoded.block_boundaries
     ] == [(5, 3), (10, 6)]
+    with pytest.raises(ProtocolDecodeError, match="output limit"):
+        decompress_mppc(b"", output_limit=MAX_MPPC_OUTPUT + 1)
 
 
 def test_missing_terminal_ack_fails_closed() -> None:
@@ -329,8 +356,8 @@ def test_authentication_shape_never_exports_payload() -> None:
 
 REAL_CAPTURE = (
     Path(__file__).resolve().parents[2]
-    / "YKAPhone-ver1.0-Preview"
-    / "evidence"
+    / "LocalTestData"
+    / "YKAPhone"
     / "mumu"
     / "instance9-yslzm-20260721"
     / "4.3-final-game-login-auto.pcapng"

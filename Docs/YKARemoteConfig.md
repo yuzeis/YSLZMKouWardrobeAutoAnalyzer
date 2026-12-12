@@ -2,24 +2,24 @@
 
 ## Stable Entry
 
-PC and Android read one public HTTPS object:
+The desktop client reads the same public `config/latest.json` and
+`config/YKAC1Dictionary.json` as YKAPhone. The second filename is historical.
+It carries the signed C2 dictionary with schema 2. The outer configuration
+uses schema 1. Both its compact catalog and registry use schema 2.
 
-`https://gitee.com/yuzeis/yka/raw/main/config/latest.json`
-
-The request runs in the background. Capture and analysis never wait for it.
-Redirects are accepted only from `gitee.com` to HTTPS
-`raw.giteeusercontent.com`.
+The client checks in the background at startup and on focus after at least
+ten minutes. The settings page permits an immediate check. Each object has
+its own ETag. A 304 response must correspond to the last committed bytes
+for that object and origin. Capture and analysis keep their initial snapshot.
 
 ## Fallback Order
 
-1. Valid local current configuration.
-2. Valid local previous configuration.
-3. Configuration bundled with the installed PC or Android release.
-4. Built-in content-driven protocol analysis.
+1. The verified current pair.
+2. The previous verified pair if it is still valid and compatible with the bundled content.
+3. The packaged pair, including when the network is unavailable.
 
-Network failure, HTTP errors, rate limits, invalid JSON, unsupported schema,
-signature failure, expiry, rollback, or an incomplete write cannot remove any
-fallback.
+If no trusted pair can be loaded, the GUI refuses a new export from capture.
+No request carries account, capture, report or export data.
 
 ## Bundle Schema
 
@@ -50,14 +50,19 @@ parsed numeric representation, including a fractional suffix such as `.0`.
   algorithms.
 - All metadata, section hashes, schemas, target package, catalog binding,
   timestamps, and minimum shell version must pass before activation.
-- The accepted bundle is written to a temporary file on the same volume,
-  flushed, renamed, re-read, and verified before the active pointer changes.
-- A lower `config_version` than the highest accepted version is rejected.
-- The prior valid version remains available as LKG rollback.
+- Configuration and dictionary versions cannot decrease. A new dictionary must
+  preserve previously accepted catalogs. The configuration selects the catalog
+  that the dictionary must contain. Every registry hash must match.
+- The client writes both files to the inactive slot and checks the bytes on disk.
+  Replacing `pair-state.json` activates the pair. A partially written slot never
+  becomes the active pair. Cached pairs are verified again when opened.
+- The wire selects its own catalog for decoding. New exports use the signed
+  dictionary's supported format and the configuration's selected catalog.
 - Remote configuration cannot change memory limits, export completeness gates,
   account binding, canonical JSON verification, or unknown-data semantics.
 
-## Repository Boundary
+## Updating the packaged content
 
-`config/` contains JSON data only. Signing tools live under `tools/`; the
-private key never enters source control, releases, APKs, EXEs, logs, or Gitee.
+Run `python Packaging/YKASyncContent.py --check` with the phone repository
+available. Use `--sync` to import an already signed release. A trust root change
+requires a separate software release. This workflow does not use signing keys.

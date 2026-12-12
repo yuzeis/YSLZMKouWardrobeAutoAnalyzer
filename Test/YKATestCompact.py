@@ -12,8 +12,9 @@ import YKACompactCodec as codec
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG = ROOT / "DatAnDict" / "YKACompactCatalog.json"
-REGISTRY = ROOT / "DatAnDict" / "YKACompactRegistry.json"
+LEGACY = ROOT / "DatAnDict" / "legacy"
+CATALOG = LEGACY / "YKACompactCatalog.json"
+REGISTRY = LEGACY / "YKACompactRegistry.json"
 
 
 @pytest.fixture
@@ -332,8 +333,8 @@ def test_artifacts_are_generated_atomically_and_preserve_draw_counts() -> None:
         target_width=261,
     )
     assert artifacts.raw_json == code
-    assert artifacts.codec_id == 3
-    assert artifacts.catalog_id == "00000102"
+    assert artifacts.codec_id == 4
+    assert artifacts.catalog_id == "00000103"
     assert len(artifacts.compressed_json) < len(code)
     assert len(artifacts.c1_base4096) < len(artifacts.c1_base64)
     with pytest.raises(codec.ArtifactError, match="原始 JSON"):

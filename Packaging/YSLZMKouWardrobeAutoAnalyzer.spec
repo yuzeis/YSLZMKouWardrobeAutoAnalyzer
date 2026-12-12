@@ -5,22 +5,31 @@ from PyInstaller.utils.hooks import collect_data_files
 
 
 project_root = Path(SPECPATH).parent
-product_name = "YSLZMKouWardrobeAutoAnalyzer-ver1.1-windows-x64"
-required_config_files = (
-    project_root / "DatAnDict" / "YKAConfigBuiltin.json",
-    project_root / "DatAnDict" / "YKAConfigTrust.json",
+product_name = "YSLZMKouWardrobeAutoAnalyzer-Ver1.2-rc1-windows-x64"
+resource_names = (
+    "YKAConfigBuiltin.json",
+    "YKAConfigTrust.json",
+    "YKAC1Dictionary.json",
+    "YKACompactCatalog.json",
+    "YKACompactRegistry.json",
+    "YKACompatibilityProfiles.json",
+    "YKAPoolCatalog.json",
+    "YKAPoolCatalogSEA.json",
 )
-missing_config_files = [
-    str(path) for path in required_config_files if not path.is_file()
-]
-if missing_config_files:
+resource_files = [project_root / "DatAnDict" / name for name in resource_names]
+missing_resources = [str(path) for path in resource_files if not path.is_file()]
+if missing_resources:
     raise FileNotFoundError(
-        "missing signed configuration resources: " + ", ".join(missing_config_files)
+        "missing runtime data files: " + ", ".join(missing_resources)
     )
 
 datas = collect_data_files("scapy", includes=["VERSION"])
+datas += [(str(path), "DatAnDict") for path in resource_files]
 datas += [
-    (str(project_root / "DatAnDict"), "DatAnDict"),
+    (str(project_root / "DatAnDict" / "legacy" / name), "DatAnDict/legacy")
+    for name in ("YKAC1Dictionary.json", "YKAConfigTrust.json", "YKACompactCatalog.json")
+]
+datas += [
     (str(project_root / "Docs"), "Docs"),
     (str(project_root / "LICENSE"), "."),
     (str(project_root / "CHANGELOG.md"), "."),

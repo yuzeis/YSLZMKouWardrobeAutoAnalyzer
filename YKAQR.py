@@ -1,4 +1,4 @@
-"""QR rendering for the three supported compact import transports."""
+"""QR rendering for the supported compact import transports."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from qrcode.constants import (
 )
 from qrcode.exceptions import DataOverflowError
 
+from YKAC2 import QR_KIND_C2_BASE64, validate_c2_base64
 import YKACompactCodec as transport
 from YKACompactCodec import (
     QR_KIND_C1_BASE4096,
@@ -25,6 +26,7 @@ QR_KINDS = (
     QR_KIND_COMPRESSED_JSON,
     QR_KIND_C1_BASE64,
     QR_KIND_C1_BASE4096,
+    QR_KIND_C2_BASE64,
 )
 PREFERRED_MAX_VERSION = 20
 
@@ -46,7 +48,7 @@ def _validate_c1_wire(wire: bytes) -> None:
         raise ValueError("二维码数据不是完整 C1 wire")
     if any((byte >> 4) > 9 or (byte & 0x0F) > 9 for byte in wire[:4]):
         raise ValueError("二维码 C1 catalog_id 不是有效 BCD")
-    if wire[4] not in {0, 1, 2, 3}:
+    if wire[4] not in transport.SUPPORTED_CODECS:
         raise ValueError("二维码 C1 codec_id 不受支持")
     checksum = int.from_bytes(wire[5:9], "big")
     actual = zlib.crc32(b"YSLZM-WIRE-H1" + wire[:5] + wire[9:]) & 0xFFFFFFFF
@@ -80,6 +82,8 @@ def _validate_payload(kind: str, payload: str) -> None:
         raise ValueError("二维码不提供原始 JSON 选项")
     if kind == QR_KIND_COMPRESSED_JSON:
         transport.decode_j1(payload)
+    elif kind == QR_KIND_C2_BASE64:
+        validate_c2_base64(payload)
     elif kind == QR_KIND_C1_BASE64:
         _validate_c1_wire(transport.decode_base64(payload))
     else:

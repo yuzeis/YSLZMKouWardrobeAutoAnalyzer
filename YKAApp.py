@@ -21,15 +21,15 @@ from typing import Any, Callable
 from PIL import Image, ImageTk
 
 import YKATheme as ui_theme
-from YKACompactCodec import (
-    ArtifactError,
-    ImportArtifacts,
-    build_import_artifacts,
-    load_catalog as load_compact_catalog,
-)
+from YKACompactCodec import ArtifactError
+from YKAExport import ImportArtifacts, build_import_artifacts, read_import, LEGACY
+from YKAC2 import QR_KIND_C2_BASE64, decode_c2
+import YKADiagnostics as diagnostics
+from YKALanguage import apply_language, resolve_language
 from YKAQR import (
     QR_KINDS,
     QR_KIND_C1_BASE64,
+    QR_KIND_C1_BASE4096,
     QR_KIND_COMPRESSED_JSON,
     QRCapacityError,
     QRMetadata,
@@ -63,16 +63,19 @@ from YKAConfigManager import ConfigSnapshot, get_default_config_manager
 from YKACore import SESSIONS_DIR, now_iso
 from YKAEnvironment import guide_install_npcap, install_scapy
 from YKAReport import (
+    LiveReportSuperseded,
     build_live_coverage,
+    build_offline_report,
     build_session_report,
     cleanup_session_capture_files,
     persist_wechat_export,
 )
+from YKASettings import load_settings, save_settings, save_compatibility_mode
 
 
 APP_NAME = "YSLZMKouWardrobeAutoAnalyzer"
-APP_VERSION = "ver1.1"
-APP_CODENAME = "Gnadenfülle"
+APP_VERSION = "Ver1.2 rc1"
+APP_CODENAME = "Glücksblätterteig"
 APP_TITLE = f"{APP_NAME} {APP_VERSION} - {APP_CODENAME}"
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
@@ -80,11 +83,24 @@ POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalog.json"
 SEA_POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalogSEA.json"
 COMPACT_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactCatalog.json"
 COMPACT_REGISTRY_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactRegistry.json"
-PROTOCOL_SPEC_PATH = RESOURCE_ROOT / "Docs" / "YKAProtocolSpec.md"
+C1_DICTIONARY_PATH = LEGACY / "YKAC1Dictionary.json"
+CONFIG_TRUST_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAConfigTrust.json"
+PROTOCOL_SPEC_PATH = RESOURCE_ROOT / "Docs" / "C2-WIRE-SPEC.md"
 LICENSE_PATH = RESOURCE_ROOT / "LICENSE"
 SOURCE_REPOSITORY_URL = "https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer"
 LIVE_ANALYSIS_INTERVAL_SECONDS = 2.0
+AUTO_FINALIZE_TASK_LABEL = "自动停止采集并生成报告"
 LIVE_CAPTURE_STATES = frozenset({"waiting_for_game", "capturing"})
+CLOSING_CAPTURE_STATES = frozenset(
+    {
+        "starting_capture",
+        "waiting_for_game",
+        "capturing",
+        "draining_capture",
+        "analyzing",
+        "stop_pending",
+    }
+)
 
 
 def pool_catalog_for_report(
@@ -328,6 +344,7 @@ def _show_startup_notice(
         style="Primary.TButton",
     ).pack(side="right")
 
+    apply_language(window, load_settings()["language"])
     _center_window(window, 640, 470)
     window.deiconify()
     window.wait_visibility()
@@ -361,14 +378,14 @@ def show_startup_notices(
 def qr_error_text(kind: str, error: Exception) -> str:
     message = str(error)
     if isinstance(error, QRCapacityError) and kind == QR_KIND_COMPRESSED_JSON:
-        return f"{message}；请切换 C1 Base64 或 C1 Base4096"
+        return f"{message}；请切换 C2 Base64"
     return message
 
 
 def qr_metadata_text(kind: str, metadata: QRMetadata) -> str:
     density = "；高密度" if metadata.high_density else ""
     guidance = (
-        "；完整衣柜建议使用 C1 Base64 或 C1 Base4096"
+        "；完整衣柜建议使用 C2 Base64"
         if kind == QR_KIND_COMPRESSED_JSON and metadata.high_density
         else ""
     )
@@ -430,6 +447,7 @@ class ReporterApp:
         self._last_import_result: ImportResult | None = None
         self._last_raw_import_code: str | None = None
         self._last_import_artifacts: ImportArtifacts | None = None
+        self._last_import_compatibility_mode_enabled: bool | None = None
         self._last_import_report_revision: int | None = None
         self._qr_source_image: Image.Image | None = None
         self._qr_preview_photo: ImageTk.PhotoImage | None = None
@@ -439,11 +457,18 @@ class ReporterApp:
         self._live_analysis_generation = 0
         self._live_analysis_inflight = False
         self._live_analysis_last_started = 0.0
-        self._live_analysis_last_revision: tuple[tuple[str, int, int], ...] | None = None
+        self._live_analysis_last_revision: (
+            tuple[tuple[str, int, int, int, int], ...] | None
+        ) = None
         self._live_analysis_last_error = ""
         self._live_analysis_retry_count = 0
+        self._live_analysis_retry_revision: (
+            tuple[tuple[str, int, int, int, int], ...] | None
+        ) = None
         self._live_decode_warning = ""
         self._live_browse_badges: dict[str, dict[str, Any]] = {}
+        self._auto_finalize_started = False
+        self._auto_import_options: tuple[int, bool] | None = None
         self._config_manager = get_default_config_manager()
         self._capture_config_snapshot: ConfigSnapshot | None = None
 
@@ -453,7 +478,16 @@ class ReporterApp:
         self.report_summary_var = tk.StringVar(value="尚未生成报告文件")
         self.import_summary_text = "尚未生成"
         self.target_image_width_var = tk.StringVar(value="261")
-        self.qr_kind_var = tk.StringVar(value=QR_KIND_C1_BASE64)
+        settings = load_settings()
+        self.compatibility_mode_var = tk.BooleanVar(value=settings["compatibility_mode"])
+        self.auto_update = tk.BooleanVar(value=settings["auto_update"])
+        self.sound = tk.BooleanVar(value=settings["sound"])
+        self.language = settings["language"]
+        self.content_var = tk.StringVar()
+        self.update_var = tk.StringVar()
+        self.qr_kind_var = tk.StringVar(value=QR_KIND_C2_BASE64)
+        self._manual_import = False
+        self._available = self._config_manager.load_snapshot()
         self.qr_meta_var = tk.StringVar(value="尚未生成")
 
         self.theme = theme or ui_theme.Theme(self.root)
@@ -461,7 +495,13 @@ class ReporterApp:
         self.root.after(100, self._drain_events)
         self.root.after(500, self._poll_collector_status)
         self._schedule_startup_preflight()
-        self._config_manager.start_background_check()
+        apply_language(self.root, self.language)
+        self._show_versions(self._available)
+        self._refresh_diagnostics()
+        self.root.bind("<FocusIn>", self._on_focus, add="+")
+        if "--smoke-test" not in sys.argv:
+            diagnostics.record("startup", "ok" if self._available else "failed", snapshot=self._available)
+            self._check_updates()
 
     # ------------------------------------------------------------------ 布局
     def _build_layout(self) -> None:
@@ -491,9 +531,11 @@ class ReporterApp:
             notebook, style="TFrame", padding=(0, sp["sm"], 0, 0)
         )
         import_tab = ttk.Frame(notebook, style="TFrame", padding=(0, sp["sm"], 0, 0))
+        settings_tab = ttk.Frame(notebook, padding=(0, sp["sm"], 0, 0))
         for tab, text in (
             (capture_report_tab, "采集与报告"),
             (import_tab, "微信导入码"),
+            (settings_tab, "词典与设置"),
         ):
             notebook.add(tab, text=text)
 
@@ -508,6 +550,7 @@ class ReporterApp:
         self._build_capture_tab(capture_panel)
         self._build_report_tab(report_panel)
         self._build_import_tab(import_tab)
+        self._build_settings_tab(settings_tab)
 
         # 底部状态区：忙碌指示 + 版本
         footer = ttk.Frame(self.root, style="TFrame")
@@ -541,6 +584,260 @@ class ReporterApp:
         legal_link.bind("<Button-1>", lambda _event: open_license(self.root))
         legal_link.bind("<Return>", lambda _event: open_license(self.root))
         legal_link.bind("<space>", lambda _event: open_license(self.root))
+
+    def _build_settings_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(2, weight=1)
+        panel = card(parent, self.theme)
+        panel.grid(row=0, column=0, sticky="ew")
+        box = panel.inner
+        self._make_button(box, "检查更新", lambda: self._check_updates(manual=True),
+                          primary=True).pack(side="right", padx=8)
+        ttk.Label(box, text="配置与词典", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box, textvariable=self.content_var, style="Body.TLabel",
+                  justify="left").pack(anchor="w", pady=6)
+        detail = ttk.Label(box, textvariable=self.update_var, style="Soft.TLabel", justify="left")
+        detail.pack(anchor="w", fill="x")
+        autowrap(detail)
+        panel = card(parent, self.theme)
+        panel.grid(row=1, column=0, sticky="ew", pady=10)
+        box = panel.inner
+        for label, variable, key in (("自动检查更新", self.auto_update, "auto_update"),
+                                     ("完成时播放提示音", self.sound, "sound")):
+            ttk.Checkbutton(box, text=label, variable=variable,
+                            command=lambda k=key, v=variable: self._set_preference(k, v.get())
+                            ).pack(side="left", padx=(0, 18))
+        ttk.Label(box, text="界面语言", style="Soft.TLabel").pack(side="left", padx=(0, 6))
+        choices = ("system", "zh", "en")
+        language = ttk.Combobox(box, state="readonly", width=18,
+                                values=("跟随系统 / System", "简体中文", "English"))
+        language.current(choices.index(self.language))
+        language.pack(side="left")
+        language.bind("<<ComboboxSelected>>",
+                      lambda _: self._set_preference("language", choices[language.current()]))
+        panel = card(parent, self.theme)
+        panel.grid(row=2, column=0, sticky="nsew")
+        box = panel.inner
+        actions = ttk.Frame(box, style="CardInner.TFrame")
+        actions.pack(fill="x", pady=(0, 8))
+        ttk.Label(actions, text="本地诊断", style="Section.TLabel").pack(side="left")
+        self._make_button(actions, "复制诊断摘要", self._copy_diagnostics).pack(side="right")
+        self._make_button(actions, "刷新记录", self._refresh_diagnostics).pack(side="right", padx=8)
+        self.diagnostic_text = ScrolledText(box, state="disabled", height=8, wrap="word")
+        style_text_widget(self.diagnostic_text, self.theme, mono=True)
+        self.diagnostic_text.pack(fill="both", expand=True)
+        self._notebook.bind("<<NotebookTabChanged>>", lambda _: self._refresh_diagnostics()
+                            if self._notebook.index("current") == 2 else None)
+
+    def _set_preference(self, key, value):
+        try:
+            save_settings({key: value})
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        if key == "language":
+            self.language = value
+            apply_language(self.root, value)
+            self._show_versions(self._available)
+        if key == "auto_update" and value:
+            self._check_updates()
+
+    def _refresh_diagnostics(self):
+        self._replace_text(self.diagnostic_text, diagnostics.summary(), readonly=True)
+        self.diagnostic_text.see("end")
+
+    def _copy_diagnostics(self):
+        self._refresh_diagnostics()
+        text = diagnostics.summary()
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.busy_var.set("已复制本地诊断摘要")
+
+    def _show_versions(self, snapshot):
+        self._available = snapshot
+        english = resolve_language(self.language) == "en"
+        if not snapshot:
+            self.content_var.set("No verified pair" if english else "没有可用的签名配置与词典")
+            return
+        catalog = snapshot.compact_catalog
+        counts = snapshot.pool_catalog["pool_counts"]
+        source = snapshot.source if english else {
+            "current": "在线缓存", "previous": "上次可用版本", "builtin": "内置"
+        }.get(snapshot.source, snapshot.source)
+        label = (("Config", "Dictionary", "Catalog", "Pools", "Backgrounds", "C2 rows") if english
+                 else ("配置", "词典", "目录", "普通池", "背景池", "C2 编码项"))
+        self.content_var.set(
+            f"{label[0]} v{snapshot.config_version}    {label[1]} v{snapshot.dictionary.dictionary_version}"
+            f"    {label[2]} {catalog['catalog_id']}    C2 F{snapshot.dictionary.export_format_version}    ·    {source}\n"
+            f"{label[3]} {counts['ordinary']}    {label[4]} {counts['background']}    "
+            f"{label[5]} {len(catalog['ordinary']) + len(catalog['background'])}")
+        state = self._config_manager._read_state()
+        when = state.get("accepted_at", "")
+        self.update_var.set(("Last verified update check   " if english else "上次成功检查    ")
+                            + (when.replace("T", " ")[:19] if isinstance(when, str) and when else "—"))
+
+    def _on_focus(self, event):
+        if event.widget == self.root and "--smoke-test" not in sys.argv:
+            self._check_updates(if_due=True)
+
+    def _check_updates(self, *, manual=False, if_due=False):
+        if not manual and not self.auto_update.get():
+            return
+        started = time.monotonic()
+
+        def finished(result, snapshot):
+            diagnostics.record("update", result, elapsed_ms=int((time.monotonic()-started)*1000),
+                               snapshot=snapshot)
+            self._events.put(("update", "", (result, snapshot), None))
+
+        if self._config_manager.start_background_check(if_due=if_due, callback=finished):
+            self.update_var.set("Checking…" if resolve_language(self.language) == "en" else "正在后台检查配置和词典…")
+        elif manual:
+            self.update_var.set("未设置有效的更新源")
+
+    def _update_complete(self, result, snapshot):
+        self._show_versions(snapshot)
+        english = resolve_language(self.language) == "en"
+        if result == "failed":
+            error = self._config_manager.last_error
+            hint = "Update failed. Current data retained." if english else "检查失败，继续使用本地版本。"
+            if "unsupported" in error or "newer shell" in error or "format version" in error:
+                hint = "Update the desktop app." if english else "新版格式需要升级电脑版。"
+            self.update_var.set(f"{hint}  {error}")
+        elif result == "activated":
+            self.update_var.set(self.update_var.get() + ("   ·   Active for new sessions" if english
+                                                        else "   ·   新配置已启用，进行中的采集保持原版本"))
+        else:
+            self.update_var.set(self.update_var.get() + ("   ·   Up to date" if english else "   ·   已是最新版本"))
+        self._refresh_diagnostics()
+
+    def _record_analysis(self, report, stage, started):
+        protocol = report.get("protocol_decode") or {}
+        errors = len(report.get("capture_parse_errors", []))
+        counts = {"errors": errors, "streams": len(protocol.get("streams", [])),
+                  "retries": getattr(self, "_live_analysis_retry_count", 0),
+                  "candidates": sum(protocol.get("candidate_game_message_counts", {}).values())}
+        diagnostics.record(stage, "failed" if protocol.get("status") == "decode_error" else
+                           "partial" if errors or protocol.get("status") != "decoded" else "ok",
+                           elapsed_ms=int((time.monotonic() - started) * 1000), counts=counts,
+                           snapshot=getattr(self, "_capture_config_snapshot", None))
+
+    def _open_capture(self):
+        if self._last_state in CLOSING_CAPTURE_STATES:
+            messagebox.showinfo(APP_NAME, "请先结束当前采集")
+            return
+        path = filedialog.askopenfilename(filetypes=[("PCAP / PCAPNG", "*.pcap *.pcapng")])
+        if not path:
+            return
+        self._reset_report_state()
+        self._last_capture_session = ""
+        snapshot = self._config_manager.load_snapshot()
+        started = time.monotonic()
+
+        def complete(report):
+            self._capture_config_snapshot = snapshot
+            self._active_session = Path(report["session_dir"])
+            self._current_report = report
+            self._report_revision += 1
+            self.session_var.set(path)
+            self.capture_badge.set("ok", "离线分析")
+            self._show_report(report)
+            self._record_analysis(report, "offline", started)
+
+        self._submit("离线分析", lambda: build_offline_report(Path(path), snapshot), complete)
+
+    def _checked_output_path(self, path: str) -> Path:
+        target = Path(path).resolve()
+        for entry in (self._current_report or {}).get("capture_files", []):
+            source = Path(entry["path"])
+            if source.resolve() == target or (target.exists() and source.exists() and source.samefile(target)):
+                raise ValueError("不能覆盖原始抓包文件")
+        return target
+
+    def _save_report(self):
+        if self._current_report is None:
+            messagebox.showinfo(APP_NAME, "尚未生成报告")
+            return
+        path = filedialog.asksaveasfilename(initialfile="YKA-report.json", defaultextension=".json")
+        if path:
+            try:
+                target = self._checked_output_path(path)
+                from YKACore import atomic_write_json
+                atomic_write_json(target, self._current_report)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror(APP_NAME, str(exc))
+
+    def _open_code(self, *, paste=False, history=False):
+        if self._last_state in CLOSING_CAPTURE_STATES:
+            messagebox.showinfo(APP_NAME, "请先结束当前采集")
+            return
+        path = None
+        if not paste:
+            path = filedialog.askopenfilename(initialdir=str(SESSIONS_DIR) if history else None,
+                                              filetypes=[("YKA", "*.json *.txt *.b64"), ("All", "*.*")])
+            if not path:
+                return
+        self._clear_import_output()
+        try:
+            width = int(self.target_image_width_var.get())
+            text = self.root.clipboard_get() if paste else None
+        except (tk.TclError, ValueError) as error:
+            messagebox.showerror(APP_NAME, str(error))
+            return
+
+        def work():
+            content = text
+            if path:
+                with Path(path).open("rb") as stream:
+                    data = stream.read(32 * 1024 * 1024 + 1)
+                if len(data) > 32 * 1024 * 1024:
+                    raise ValueError("导入文件过大")
+                content = data.decode("utf-8-sig")
+            return read_import(content, self._config_manager.load_snapshot(), width)
+
+        def complete(artifacts):
+            self._manual_import = True
+            self.target_image_width_var.set(str(artifacts.target_width))
+            self._last_import_report_revision = self._report_revision
+            self._last_raw_import_code = artifacts.raw_json
+            self._replace_text(self.import_text, artifacts.raw_json, readonly=True)
+            self._show_artifacts(artifacts)
+            self.import_badge.set("warn" if artifacts.warning else "ok", "已读取")
+            self._set_import_summary(self._code_description(artifacts))
+            self._import_scroll_canvas.yview_moveto(0)
+
+        self._submit("读取导入码", work, complete)
+
+    @staticmethod
+    def _code_description(artifacts):
+        if artifacts.warning:
+            return artifacts.warning
+        if artifacts.c2_base64:
+            count = len(artifacts.c2_base64)
+            kind = f"C2 F{artifacts.codec_id}    {artifacts.target_width} px"
+        else:
+            count = len(artifacts.c1_base64)
+            kind = f"C1 codec {artifacts.codec_id}"
+        return (f"{kind}    目录 {artifacts.catalog_id}    词典 v{artifacts.dictionary_version}"
+                f"    Base64 {count} 字符    原始 JSON {len(artifacts.raw_json.encode('utf-8'))} B")
+
+    def _show_artifacts(self, artifacts):
+        self._last_import_artifacts = artifacts
+        self._replace_text(self.compressed_json_text, artifacts.compressed_json, readonly=True)
+        if artifacts.c2_base64:
+            self._c2_panel.grid()
+        else:
+            self._c2_panel.grid_remove()
+        self._replace_text(self.c2_text, artifacts.c2_base64, readonly=True)
+        if artifacts.c1_base64:
+            self._legacy_panel.grid()
+            self._replace_text(self.c1_base64_text, artifacts.c1_base64, readonly=True)
+            self._replace_text(self.c1_base4096_text, artifacts.c1_base4096, readonly=True)
+        kinds = artifacts.qr_kinds()
+        self.qr_selector.configure(values=kinds)
+        self.qr_kind_var.set(kinds[0])
+        self._render_selected_qr()
 
     def _make_button(
         self,
@@ -649,6 +946,9 @@ class ReporterApp:
             buttons, "环境检查", self.run_preflight, long_task=True
         ).pack(side="left", padx=sp["sm"])
 
+        self._make_button(buttons, "打开抓包文件", self._open_capture, long_task=True).pack(
+            side="left", padx=sp["sm"])
+
         # 日志卡片
         log_card = card(parent, theme)
         log_card.grid(row=3, column=0, sticky="nsew", pady=(sp["md"], 0))
@@ -695,6 +995,8 @@ class ReporterApp:
         ttk.Label(detail_inner, text="证据明细", style="Section.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, sp["sm"])
         )
+        self._make_button(detail_inner, "保存报告", self._save_report, long_task=True).grid(
+            row=0, column=0, sticky="e", pady=(0, sp["sm"]))
         self.report_text = ScrolledText(
             detail_inner, height=14, wrap="word", state="disabled",
         )
@@ -766,11 +1068,26 @@ class ReporterApp:
         protocol_link.bind("<Button-1>", lambda _event: self.show_protocol_spec())
         protocol_link.bind("<Return>", lambda _event: self.show_protocol_spec())
         protocol_link.bind("<space>", lambda _event: self.show_protocol_spec())
+        compatibility_row = ttk.Frame(inner, style="CardInner.TFrame")
+        compatibility_row.pack(fill="x", pady=(sp["md"], 0))
+        ttk.Checkbutton(
+            compatibility_row,
+            text="兼容模式（缺失填 0）",
+            variable=self.compatibility_mode_var,
+            command=self._save_compatibility_mode,
+        ).pack(side="left")
         actions = ttk.Frame(inner, style="CardInner.TFrame")
         actions.pack(fill="x", pady=(sp["md"], 0))
         self._make_button(
-            actions, "生成完整导入码", self.generate_wechat_code, primary=True
+            actions, "生成导入码", self.generate_wechat_code, primary=True, long_task=True
         ).pack(side="left", padx=(0, sp["sm"]))
+
+        for caption, command in (
+            ("打开导入码", self._open_code),
+            ("粘贴导入码", lambda: self._open_code(paste=True)),
+            ("历史结果", lambda: self._open_code(history=True)),
+        ):
+            self._make_button(actions, caption, command, long_task=True).pack(side="left", padx=sp["xs"])
 
         # 覆盖警告条
         warning = Banner(
@@ -791,12 +1108,13 @@ class ReporterApp:
         self.import_summary_frame = ttk.Frame(
             summary_inner, style="CardInner.TFrame"
         )
+        self.import_summary_frame._yka_language_skip = True
         self.import_summary_frame.grid(row=1, column=0, sticky="ew")
         self._set_import_summary(self.import_summary_text)
 
         self.import_text = self._build_artifact_text_card(
             content,
-            row=3,
+            row=4,
             column=0,
             title="原始 JSON",
             artifact="raw",
@@ -804,16 +1122,16 @@ class ReporterApp:
         )
 
         output_grid = ttk.Frame(content, style="TFrame")
-        output_grid.grid(row=4, column=0, sticky="ew", pady=(sp["md"], 0))
+        output_grid.grid(row=3, column=0, sticky="ew", pady=(sp["md"], 0))
         output_grid.columnconfigure(0, weight=1, uniform="compact-output")
         output_grid.columnconfigure(1, weight=1, uniform="compact-output")
 
-        self.compressed_json_text = self._build_artifact_text_card(
+        self.c2_text = self._build_artifact_text_card(
             output_grid,
             row=0,
             column=0,
-            title="压缩原始 JSON",
-            artifact="compressed",
+            title="C2 导入码",
+            artifact="c2",
             height=18,
             padx=(0, sp["sm"]),
         )
@@ -835,6 +1153,7 @@ class ReporterApp:
             state="readonly",
             width=18,
         )
+        self.qr_selector = selector
         selector.grid(row=0, column=1, sticky="e")
         selector.bind("<<ComboboxSelected>>", self._render_selected_qr)
 
@@ -874,9 +1193,15 @@ class ReporterApp:
             self.show_qr_fullscreen,
         ).pack(side="left", padx=sp["xs"])
 
+        self.compressed_json_text = self._build_artifact_text_card(
+            content, row=5, column=0, title="压缩原始 JSON", artifact="compressed", height=5)
+        self._legacy_panel = ttk.Frame(content)
+        self._legacy_panel.grid(row=6, column=0, sticky="ew")
+        self._legacy_panel.columnconfigure((0, 1), weight=1, uniform="old-codes")
+        self._legacy_panel.grid_remove()
         self.c1_base64_text = self._build_artifact_text_card(
-            output_grid,
-            row=1,
+            self._legacy_panel,
+            row=0,
             column=0,
             title="C1 Base64 压缩",
             artifact="base64",
@@ -885,8 +1210,8 @@ class ReporterApp:
             padx=(0, sp["sm"]),
         )
         self.c1_base4096_text = self._build_artifact_text_card(
-            output_grid,
-            row=1,
+            self._legacy_panel,
+            row=0,
             column=1,
             title="C1 Base4096 压缩",
             artifact="base4096",
@@ -910,6 +1235,8 @@ class ReporterApp:
         if pady is None:
             pady = (self.theme.space["md"], 0)
         panel = card(parent, self.theme)
+        if artifact == "c2":
+            self._c2_panel = panel
         panel.grid(
             row=row,
             column=column,
@@ -1017,11 +1344,18 @@ class ReporterApp:
         self._append_log(f"{label}...")
 
         def runner() -> None:
+            started = time.monotonic()
+            stage = {"读取导入码": "import", "离线分析": "offline", "启动采集": "capture",
+                     AUTO_FINALIZE_TASK_LABEL: "analysis", "停止采集并生成报告": "analysis"}.get(label)
             try:
                 result = work()
             except Exception as error:
+                if stage:
+                    diagnostics.record(stage, "failed", elapsed_ms=int((time.monotonic()-started)*1000))
                 self._events.put(("error", label, error, None))
             else:
+                if stage in {"import", "analysis"}:
+                    diagnostics.record(stage, "ok", elapsed_ms=int((time.monotonic()-started)*1000))
                 self._events.put(("ok", label, result, on_success))
 
         threading.Thread(target=runner, name=f"yka-{label}", daemon=True).start()
@@ -1032,11 +1366,17 @@ class ReporterApp:
                 kind, label, value, callback = self._events.get_nowait()
             except queue.Empty:
                 break
+            if kind == "update":
+                self._update_complete(*value)
+                continue
             if kind in {"live", "live_error", "live_retry"}:
                 self._handle_live_analysis_event(kind, value)
                 continue
             self._busy_count = max(0, self._busy_count - 1)
             if kind == "error":
+                if label == AUTO_FINALIZE_TASK_LABEL:
+                    self._auto_finalize_started = False
+                    self._auto_import_options = None
                 self._append_log(f"{label}失败：{value}")
                 messagebox.showerror(APP_NAME, f"{label}失败\n\n{value}")
             else:
@@ -1062,7 +1402,12 @@ class ReporterApp:
         self._live_analysis_inflight = False
         if kind == "live_retry":
             self._live_analysis_last_revision = None
-            self._live_analysis_retry_count += 1
+            revision = value.get("revision")
+            if revision != getattr(self, "_live_analysis_retry_revision", None):
+                self._live_analysis_retry_revision = revision
+                self._live_analysis_retry_count = 1
+            else:
+                self._live_analysis_retry_count += 1
             report = value.get("report")
             if self._live_analysis_retry_count >= 3 and isinstance(report, dict):
                 warning = self._decode_warning_for_report(report)
@@ -1086,12 +1431,15 @@ class ReporterApp:
         if not isinstance(report, dict):
             return
         self._live_analysis_retry_count = 0
+        self._live_analysis_retry_revision = None
         warning = self._decode_warning_for_report(report)
         self._set_live_decode_warning(warning)
         if warning:
             return
         snapshot = self._browse_status_snapshot(report)
         self._apply_browse_snapshot(snapshot, monotonic=True)
+        if self._auto_export_ready(report):
+            self._begin_auto_finalize()
 
     def _set_live_decode_warning(self, warning: str) -> None:
         previous_warning = getattr(self, "_live_decode_warning", "")
@@ -1200,14 +1548,20 @@ class ReporterApp:
         return preflight()
 
     def start_capture(self) -> None:
+        self._reset_report_state()
         manager = getattr(self, "_config_manager", None)
         self._capture_config_snapshot = (
             manager.load_snapshot() if manager is not None else None
         )
+        if self._capture_config_snapshot is None:
+            messagebox.showerror(APP_NAME, "没有可用的签名配置与词典，请检查更新。")
+            return
+        self._capture_started = time.monotonic()
+        if hasattr(self, "auto_update"):
+            self._check_updates(if_due=True)
         self._submit("启动采集", start_background, self._show_started)
 
     def _show_started(self, result: dict[str, Any]) -> None:
-        self._reset_report_state()
         self._apply_status(result)
         session_value = result.get("session_dir")
         if isinstance(session_value, str) and session_value:
@@ -1225,17 +1579,91 @@ class ReporterApp:
                     self._append_log(f"实时报告：{persistence['path']}")
             except Exception as error:
                 self._append_log(f"初始化实时报告失败：{error}")
-        self._append_log("采集器已启动。现在正常进入游戏并浏览需要记录的页面即可。")
+        self._append_log("采集器已启动。现在正常进入游戏并打开衣柜页面即可。")
         self._append_log(
-            "捕获到网络数据后会先显示“正在识别游戏协议”；只有解析门通过后才会生成结果。"
+            "识别到可生成导入码的真实衣柜数据后，程序会自动停止采集、"
+            "生成最终报告和导出码。"
         )
 
     def stop_capture(self) -> None:
+        self._invalidate_live_analysis()
         self._submit(
             "停止采集并生成报告文件",
             self._stop_and_build_report,
             self._show_stopped,
         )
+
+    def _auto_export_ready(self, report: dict[str, Any]) -> bool:
+        if getattr(self, "_auto_finalize_started", False):
+            return False
+        config_snapshot = getattr(self, "_capture_config_snapshot", None)
+        if config_snapshot is None:
+            return False
+        protocol = report.get("protocol_decode", {})
+        if isinstance(protocol, dict) and protocol.get("status") == "decode_error":
+            return False
+        coverage = report.get("data_coverage", {})
+        wardrobe = (
+            coverage.get("wardrobe_presence")
+            if isinstance(coverage, dict)
+            else None
+        )
+        if not isinstance(wardrobe, dict):
+            return False
+        evidence_level = str(wardrobe.get("evidence_level") or "")
+        evidence_sources = wardrobe.get("evidence_sources", [])
+        direct_source = bool(
+            isinstance(evidence_sources, list) and "direct" in evidence_sources
+        )
+        if evidence_level not in {"direct", "corroborated"} and not direct_source:
+            return False
+        fashion_count = self._nonnegative_int(
+            wardrobe.get("compatibility_fashion_count")
+        ) or self._nonnegative_int(wardrobe.get("fashion_count"))
+        if fashion_count <= 0:
+            return False
+        try:
+            target_width = int(self.target_image_width_var.get().strip())
+            compatibility_mode = bool(self.compatibility_mode_var.get())
+            candidate = generate_import_code_from_report(
+                report,
+                pool_catalog_for_report(report, config_snapshot.pool_catalog),
+                target_image_width_px=target_width,
+                compatibility_mode=compatibility_mode,
+            )
+        except (ImportDataError, KeyError, OSError, TypeError, ValueError):
+            return False
+        if not candidate.records:
+            return False
+        self._auto_import_options = (target_width, compatibility_mode)
+        return True
+
+    def _begin_auto_finalize(self) -> None:
+        if (
+            getattr(self, "_auto_finalize_started", False)
+            or getattr(self, "_busy_count", 0) > 0
+            or self._last_state not in LIVE_CAPTURE_STATES
+        ):
+            return
+        self._auto_finalize_started = True
+        self._invalidate_live_analysis()
+        self._append_log(
+            "已识别到可生成导入码的衣柜数据，正在安全停止采集并完成导出。"
+        )
+        self._submit(
+            AUTO_FINALIZE_TASK_LABEL,
+            self._stop_and_build_report,
+            self._show_auto_stopped,
+        )
+
+    def _show_auto_stopped(self, result: dict[str, Any]) -> None:
+        self._show_stopped(result)
+        self.generate_wechat_code(automatic=True)
+        if (
+            self._last_import_report_revision == self._report_revision
+            and self._last_raw_import_code is not None
+        ):
+            self._append_log("自动采集、最终分析和导出码生成已完成。")
 
     def _stop_and_build_report(self) -> dict[str, Any]:
         status = request_stop(timeout=30.0)
@@ -1258,13 +1686,24 @@ class ReporterApp:
         report_path = (
             persistence.get("path") if isinstance(persistence, dict) else None
         )
-        final_status = {
-            **status,
-            "state": "stopped",
-            "analysis_pending": False,
-            "report_path": report_path,
-            "report_persisted": bool(report_path),
-        }
+        if (
+            not isinstance(persistence, dict)
+            or persistence.get("state") != "final"
+            or not report_path
+        ):
+            raise RuntimeError("最终报告没有成功落盘")
+        persisted_status = report.get("status", {})
+        final_status = (
+            dict(persisted_status)
+            if isinstance(persisted_status, dict)
+            else {
+                **status,
+                "state": "stopped",
+                "analysis_pending": False,
+                "report_path": report_path,
+                "report_persisted": bool(report_path),
+            }
+        )
         return {"status": final_status, "report": report}
 
     def _show_stopped(self, result: dict[str, Any]) -> None:
@@ -1276,6 +1715,7 @@ class ReporterApp:
         if not isinstance(report, dict):
             raise ValueError("报告根节点不是对象")
         self._current_report = report
+        self._record_analysis(report, "capture", getattr(self, "_capture_started", time.monotonic()))
         self._report_revision += 1
         self._clear_import_output()
         self._show_report(report)
@@ -1323,10 +1763,13 @@ class ReporterApp:
         self._live_analysis_inflight = False
         self._live_analysis_last_revision = None
         self._live_analysis_retry_count = 0
+        self._live_analysis_retry_revision = None
 
     @staticmethod
-    def _capture_revision(session_dir: Path) -> tuple[tuple[str, int, int], ...]:
-        revision: list[tuple[str, int, int]] = []
+    def _capture_revision(
+        session_dir: Path,
+    ) -> tuple[tuple[str, int, int, int, int], ...]:
+        revision: list[tuple[str, int, int, int, int]] = []
         try:
             paths = sorted((session_dir / "pcap").glob("*.pcapng"))
         except OSError:
@@ -1337,7 +1780,15 @@ class ReporterApp:
             except OSError:
                 return ()
             if stat.st_size > 0:
-                revision.append((path.name, stat.st_size, stat.st_mtime_ns))
+                revision.append(
+                    (
+                        path.name,
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_dev,
+                        stat.st_ino,
+                    )
+                )
         return tuple(revision)
 
     def _maybe_start_live_analysis(self, status: dict[str, Any]) -> None:
@@ -1370,6 +1821,20 @@ class ReporterApp:
                 report = build_live_coverage(
                     session_dir,
                     config_snapshot=config_snapshot,
+                    expected_revision=revision,
+                )
+            except LiveReportSuperseded:
+                self._events.put(
+                    (
+                        "live_retry",
+                        "实时页面检测",
+                        {
+                            "generation": generation,
+                            "session_dir": str(session_dir),
+                            "revision": revision,
+                        },
+                        None,
+                    )
                 )
             except Exception as error:
                 self._events.put(
@@ -1379,19 +1844,18 @@ class ReporterApp:
                         {
                             "generation": generation,
                             "session_dir": str(session_dir),
+                            "revision": revision,
                             "error": f"{type(error).__name__}: {error}",
                         },
                         None,
                     )
                 )
             else:
-                protocol_decode = report.get("protocol_decode", {})
-                decode_status = (
-                    str(protocol_decode.get("status") or "")
-                    if isinstance(protocol_decode, dict)
-                    else ""
+                kind = (
+                    "live_retry"
+                    if self._decode_warning_for_report(report)
+                    else "live"
                 )
-                kind = "live_retry" if decode_status == "decode_error" else "live"
                 self._events.put(
                     (
                         kind,
@@ -1399,6 +1863,7 @@ class ReporterApp:
                         {
                             "generation": generation,
                             "session_dir": str(session_dir),
+                            "revision": revision,
                             "report": report,
                         },
                         None,
@@ -1669,6 +2134,10 @@ class ReporterApp:
         self._live_analysis_last_error = ""
         self._live_decode_warning = ""
         self._live_browse_badges = {}
+        self._auto_finalize_started = False
+        self._auto_import_options = None
+        self._active_session = None
+        self._capture_config_snapshot = None
         self._current_report = None
         self._report_revision += 1
         self._clear_import_output()
@@ -1775,13 +2244,23 @@ class ReporterApp:
         )
 
     # ---------------------------------------------------------------- 导入码
+    def _save_compatibility_mode(self) -> None:
+        enabled = bool(self.compatibility_mode_var.get())
+        try:
+            save_compatibility_mode(enabled)
+        except (OSError, TypeError, ValueError) as error:
+            self._append_log(f"兼容模式设置保存失败：{error}")
+
     def _clear_import_output(self) -> None:
+        self._manual_import = False
         self._last_import_result = None
         self._last_raw_import_code = None
         self._last_import_artifacts = None
+        self._last_import_compatibility_mode_enabled = None
         self._last_import_report_revision = None
         for widget in (
             self.import_text,
+            self.c2_text,
             self.compressed_json_text,
             self.c1_base64_text,
             self.c1_base4096_text,
@@ -1792,6 +2271,7 @@ class ReporterApp:
         self._qr_metadata = None
         self.qr_canvas.delete("all")
         self.qr_meta_var.set("尚未生成")
+        self._legacy_panel.grid_remove()
         self.import_badge.set("empty", "尚未生成")
         self._set_import_summary("尚未生成")
 
@@ -1812,6 +2292,8 @@ class ReporterApp:
         transports = {"raw_json": raw_json}
         catalog_id: str | None = None
         codec_id: int | None = None
+        dictionary_id: str | None = None
+        dictionary_version: int | None = None
         if artifacts is not None:
             transports.update(
                 {
@@ -1820,8 +2302,21 @@ class ReporterApp:
                     "c1_base4096": artifacts.c1_base4096,
                 }
             )
+            if getattr(artifacts, "c2_base64", ""):
+                transports["c2_base64"] = artifacts.c2_base64
+            transports = {key: value for key, value in transports.items() if value}
             catalog_id = artifacts.catalog_id
             codec_id = artifacts.codec_id
+            dictionary_id = getattr(artifacts, "dictionary_id", None)
+            dictionary_version = getattr(artifacts, "dictionary_version", None)
+        import_result = getattr(self, "_last_import_result", None)
+        compatibility_applied = bool(
+            import_result is not None
+            and import_result.compatibility_mode_applied
+        )
+        compatibility_enabled = bool(
+            getattr(self, "_last_import_compatibility_mode_enabled", False)
+        )
         return {
             "schema_version": 1,
             "generated_at": now_iso(),
@@ -1829,9 +2324,19 @@ class ReporterApp:
             "version": APP_VERSION,
             "session_dir": str(self._active_session.resolve()),
             "report_generated_at": report_generated_at,
+            "configuration": ((self._current_report.get("protocol_decode") or {}).get(
+                "compatibility_profile") or {}).get("configuration"),
+            "c2_format_version": codec_id if transports.get("c2_base64") else None,
             "report_path": persistence.get("path"),
             "catalog_id": catalog_id,
             "codec_id": codec_id,
+            "dictionary_id": dictionary_id,
+            "dictionary_version": dictionary_version,
+            "compatibility_mode": {
+                "enabled": compatibility_enabled,
+                "applied": compatibility_applied,
+                "missing_value": 0 if compatibility_applied else None,
+            },
             "target_width": target_width,
             "transports": transports,
         }
@@ -1854,37 +2359,51 @@ class ReporterApp:
             artifacts,
         )
         export_path = persist_wechat_export(self._active_session, payload)
-        cleanup = cleanup_session_capture_files(self._active_session)
+        cleanup = self._cleanup_exported_capture()
         return export_path, cleanup
 
-    def generate_wechat_code(self) -> None:
+    def _cleanup_exported_capture(self) -> dict:
+        if self._current_report.get("analysis_source") == "offline_capture":
+            return {"removed_file_count": 0}
+        return cleanup_session_capture_files(self._active_session)
+
+    def generate_wechat_code(self, *, automatic: bool = False) -> None:
+        started = time.monotonic()
         self._clear_import_output()
         try:
             if self._current_report is None:
                 raise ImportDataError("尚未生成最终报告，请先完成一次采集")
-            target_width = int(self.target_image_width_var.get().strip())
+            automatic_options = (
+                getattr(self, "_auto_import_options", None) if automatic else None
+            )
+            if automatic_options is not None:
+                target_width, compatibility_mode = automatic_options
+            else:
+                target_width = int(self.target_image_width_var.get().strip())
+                compatibility_mode = bool(
+                    getattr(self, "compatibility_mode_var", None).get()
+                    if getattr(self, "compatibility_mode_var", None) is not None
+                    else True
+                )
             config_snapshot = getattr(self, "_capture_config_snapshot", None)
-            configured_pool_catalog = (
-                config_snapshot.pool_catalog
-                if config_snapshot is not None
-                else POOL_CATALOG_PATH
-            )
-            pool_catalog = pool_catalog_for_report(
-                self._current_report,
-                configured_pool_catalog,
-            )
+            if config_snapshot is None:
+                raise ImportDataError("本次采集没有可用的签名配置快照，请重新采集")
+            pool_catalog = pool_catalog_for_report(self._current_report, config_snapshot.pool_catalog)
             result = generate_import_code_from_report(
                 self._current_report,
                 pool_catalog,
                 target_image_width_px=target_width,
+                compatibility_mode=compatibility_mode,
             )
         except (ImportDataError, KeyError, OSError, TypeError, ValueError) as error:
+            diagnostics.record("export", "failed", elapsed_ms=int((time.monotonic()-started)*1000))
             self.import_badge.set("error", "生成失败")
             messagebox.showerror(APP_NAME, f"生成失败\n\n{error}")
             return
 
         self._last_import_result = result
         self._last_raw_import_code = result.code
+        self._last_import_compatibility_mode_enabled = compatibility_mode
         self._last_import_report_revision = self._report_revision
         self._replace_text(self.import_text, result.code, readonly=True)
 
@@ -1897,30 +2416,15 @@ class ReporterApp:
             self._append_log(f"原始微信导入 JSON 落盘失败：{error}")
 
         try:
-            compact_catalog = (
-                config_snapshot.compact_catalog
-                if config_snapshot is not None
-                else COMPACT_CATALOG_PATH
-            )
-            compact_registry = (
-                config_snapshot.compact_registry
-                if config_snapshot is not None
-                else COMPACT_REGISTRY_PATH
-            )
             artifacts = build_import_artifacts(
-                result.code,
-                catalog_path=compact_catalog,
-                registry_path=compact_registry,
-                target_width=target_width,
-                expected_pool_keys=tuple(
-                    record.pool_key for record in result.records
-                ),
+                result.code, snapshot=config_snapshot, target_width=target_width,
+                legacy=pool_catalog == SEA_POOL_CATALOG_PATH,
             )
         except (ArtifactError, KeyError, OSError, TypeError, ValueError) as error:
             cleanup_text = ""
             if raw_export_path is not None and self._active_session is not None:
                 try:
-                    cleanup = cleanup_session_capture_files(self._active_session)
+                    cleanup = self._cleanup_exported_capture()
                 except (OSError, RuntimeError, TypeError, ValueError) as cleanup_error:
                     cleanup_text = f"；抓包清理失败：{cleanup_error}"
                     self._append_log(f"抓包清理失败：{cleanup_error}")
@@ -1950,23 +2454,7 @@ class ReporterApp:
             )
             return
 
-        self._last_import_artifacts = artifacts
-        self._replace_text(
-            self.compressed_json_text,
-            artifacts.compressed_json,
-            readonly=True,
-        )
-        self._replace_text(
-            self.c1_base64_text,
-            artifacts.c1_base64,
-            readonly=True,
-        )
-        self._replace_text(
-            self.c1_base4096_text,
-            artifacts.c1_base4096,
-            readonly=True,
-        )
-        self._render_selected_qr()
+        self._show_artifacts(artifacts)
         persistence_error = ""
         storage_text = ""
         try:
@@ -2001,11 +2489,18 @@ class ReporterApp:
         )
         if (
             persistence_error
+            or artifacts.warning
+            or result.compatibility_mode_applied
             or unresolved
             or result.unobserved_draw_count
             or result.draw_evidence_level in {"candidate", "mixed"}
         ):
-            self.import_badge.set("warn", "已生成 · 含待人工确认项")
+            label = (
+                "兼容模式已生成"
+                if result.compatibility_mode_applied
+                else "已生成 · 含待人工确认项"
+            )
+            self.import_badge.set("warn", label)
         else:
             self.import_badge.set("ok", "已生成")
         self._set_import_summary(
@@ -2021,19 +2516,22 @@ class ReporterApp:
             f"未映射 {result.unmapped_server_draw_pool_count} 池；"
             f"证据 {result.draw_evidence_level}；背景池 {result.background_pool_count} 条\n"
             f"状态分布：{status_text}\n"
-            f"紧凑目录 {artifacts.catalog_id}；codec {artifacts.codec_id}；"
-            f"原始 {len(artifacts.raw_json.encode('utf-8'))} B；"
-            f"压缩原始 {len(artifacts.compressed_json)} 字符；"
-            f"C1 wire {len(artifacts.wire)} B；"
-            f"Base64 {len(artifacts.c1_base64)} 字符；"
-            f"Base4096 {len(artifacts.c1_base4096)} 字符\n"
+            f"{self._code_description(artifacts)}\n"
             f"{storage_text}\n"
             f"{warning_text}"
         )
 
+        diagnostics.record("export", "partial" if artifacts.warning or persistence_error else "ok",
+                           elapsed_ms=int((time.monotonic()-started)*1000),
+                           counts={"rows": len(result.records)}, snapshot=config_snapshot)
+        if not persistence_error and self.sound.get():
+            diagnostics.play_completion_sound()
+        self._notebook.select(1)
+        self._import_scroll_canvas.yview_moveto(0)
+
     def _require_current_artifacts(self) -> ImportArtifacts:
         if (
-            self._current_report is None
+            (self._current_report is None and not self._manual_import)
             or self._last_import_report_revision != self._report_revision
             or self._last_import_artifacts is None
         ):
@@ -2042,7 +2540,7 @@ class ReporterApp:
 
     def _require_current_raw_import_code(self) -> str:
         if (
-            self._current_report is None
+            (self._current_report is None and not self._manual_import)
             or self._last_import_report_revision != self._report_revision
             or self._last_raw_import_code is None
         ):
@@ -2093,6 +2591,7 @@ class ReporterApp:
             return "原始 JSON", self._require_current_raw_import_code()
         artifacts = self._require_current_artifacts()
         values = {
+            "c2": ("C2 Base64", artifacts.c2_base64),
             "compressed": ("压缩原始 JSON", artifacts.compressed_json),
             "base64": ("C1 Base64", artifacts.c1_base64),
             "base4096": ("C1 Base4096", artifacts.c1_base4096),
@@ -2101,6 +2600,8 @@ class ReporterApp:
             kind = self.qr_kind_var.get()
             return kind, artifacts.qr_payload(kind)
         try:
+            if not values[artifact][1]:
+                raise ValueError("本次结果没有此格式")
             return values[artifact]
         except KeyError as error:
             raise ValueError("未知输出类型") from error
@@ -2142,6 +2643,7 @@ class ReporterApp:
             return
         is_json = artifact == "raw"
         names = {
+            "c2": "wechat-import-c2-base64.txt",
             "raw": "wechat-import-code.json",
             "compressed": "wechat-import-compressed-j1.txt",
             "base64": "wechat-import-c1-base64.txt",
@@ -2159,8 +2661,8 @@ class ReporterApp:
         )
         if target:
             try:
-                Path(target).write_text(value + "\n", encoding="utf-8")
-            except OSError as error:
+                self._checked_output_path(target).write_text(value + "\n", encoding="utf-8")
+            except (OSError, ValueError) as error:
                 messagebox.showerror(APP_NAME, f"保存失败\n\n{error}")
                 return
             self.busy_var.set(f"{label} 已保存")
@@ -2218,9 +2720,10 @@ class ReporterApp:
             messagebox.showerror(APP_NAME, str(error))
             return
         slug = {
-            QR_KINDS[0]: "compressed-json",
-            QR_KINDS[1]: "c1-base64",
-            QR_KINDS[2]: "c1-base4096",
+            QR_KIND_COMPRESSED_JSON: "compressed-json",
+            QR_KIND_C1_BASE64: "c1-base64",
+            QR_KIND_C1_BASE4096: "c1-base4096",
+            QR_KIND_C2_BASE64: "c2-base64",
         }[kind]
         target = filedialog.asksaveasfilename(
             title=f"保存{kind}二维码",
@@ -2230,8 +2733,8 @@ class ReporterApp:
         )
         if target:
             try:
-                self._qr_source_image.save(target, format="PNG")
-            except OSError as error:
+                self._qr_source_image.save(self._checked_output_path(target), format="PNG")
+            except (OSError, ValueError) as error:
                 messagebox.showerror(APP_NAME, f"保存失败\n\n{error}")
                 return
             self.busy_var.set(f"{kind}二维码已保存")
@@ -2268,7 +2771,10 @@ class ReporterApp:
 
     def show_protocol_spec(self) -> None:
         try:
-            content = PROTOCOL_SPEC_PATH.read_text(encoding="utf-8")
+            path = PROTOCOL_SPEC_PATH
+            if self._last_import_artifacts and self._last_import_artifacts.c1_base64:
+                path = path.with_name("YKAProtocolSpec.md")
+            content = path.read_text(encoding="utf-8")
         except OSError as error:
             messagebox.showerror(APP_NAME, f"无法读取压缩协议\n\n{error}")
             return
@@ -2287,6 +2793,7 @@ class ReporterApp:
         )
         window.bind("<Escape>", lambda _event: window.destroy())
         window.transient(self.root)
+        apply_language(window, self.language)
         window.focus_set()
 
     # ---------------------------------------------------------------- 其他
@@ -2310,30 +2817,35 @@ class ReporterApp:
         if self._busy_count:
             messagebox.showinfo(APP_NAME, "当前任务尚未结束，请等待任务完成后再关闭。")
             return
-        if self._last_state in {
-            "starting_capture",
-            "waiting_for_game",
-            "capturing",
-            "draining_capture",
-            "analyzing",
-            "stop_pending",
-        }:
+        try:
+            runtime_state = str(current_capture_status().get("state") or "")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            if self._last_state not in CLOSING_CAPTURE_STATES:
+                messagebox.showerror(
+                    APP_NAME,
+                    "无法确认采集器是否已经停止，界面将保持打开。\n\n"
+                    f"请稍后重试：{error}",
+                )
+                return
+            runtime_state = ""
+        if (
+            self._last_state in CLOSING_CAPTURE_STATES
+            or runtime_state in CLOSING_CAPTURE_STATES
+        ):
             proceed = messagebox.askyesno(
                 APP_NAME,
                 "采集仍在进行。关闭前将先停止采集，是否继续？",
             )
             if not proceed:
                 return
+            self._invalidate_live_analysis()
             try:
-                status = request_stop(timeout=30.0)
+                result = self._stop_and_build_report()
+                self._show_stopped(result)
             except Exception as error:
-                messagebox.showerror(APP_NAME, f"停止采集失败，界面将保持打开\n\n{error}")
-                return
-            if status.get("state") != "stopped":
                 messagebox.showerror(
                     APP_NAME,
-                    "尚未确认采集器已停止，界面将保持打开。\n\n"
-                    + str(status.get("error") or status.get("state") or "未知状态"),
+                    f"停止采集或生成最终报告失败，界面将保持打开\n\n{error}",
                 )
                 return
         self.root.destroy()
@@ -2370,9 +2882,12 @@ def _report_persistence_smoke() -> dict[str, Any]:
         (session_dir / "session.json").write_text("{}", encoding="utf-8")
         (session_dir / "events.jsonl").write_text("", encoding="utf-8")
         (session_dir / "status.json").write_text(
-            '{"state":"stopped"}', encoding="utf-8"
+            '{"state":"capturing"}', encoding="utf-8"
         )
         live = build_live_coverage(session_dir)
+        (session_dir / "status.json").write_text(
+            '{"state":"stopped","analysis_pending":true}', encoding="utf-8"
+        )
         final = build_session_report(session_dir)
         capture_path = pcap_dir / "smoke.pcapng"
         capture_path.write_bytes(b"smoke")
@@ -2531,36 +3046,29 @@ def main() -> int:
     if args.smoke_test:
         root.update_idletasks()
         root.update()
-        compact_catalog = load_compact_catalog(
-            COMPACT_CATALOG_PATH,
-            COMPACT_REGISTRY_PATH,
-        )
-        smoke_rows = [
-            [pool["key"], int(index == 0), 0]
-            for index, pool in enumerate(compact_catalog["ordinary"])
-        ]
-        smoke_rows.extend(
-            [background["key"], 0]
-            for background in compact_catalog["background"]
-        )
-        smoke_raw = json.dumps(
-            smoke_rows,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        smoke_artifacts = build_import_artifacts(
-            smoke_raw,
-            catalog_path=COMPACT_CATALOG_PATH,
-            registry_path=COMPACT_REGISTRY_PATH,
-            target_width=int(compact_catalog["default_width"]),
-            expected_pool_keys=tuple(str(row[0]) for row in smoke_rows),
-        )
+        snapshot = app._available
+        if snapshot is None:
+            raise RuntimeError("no verified configuration and dictionary")
+        compact_catalog = snapshot.compact_catalog
+        smoke_rows = [[pool["key"], 0] if pool.get("pool_type") == "background"
+                      or str(pool.get("att_type", "")).lower() == "attbg"
+                      else [pool["key"], 0, 0] for pool in snapshot.pool_catalog["pools"]]
+        smoke_raw = json.dumps(smoke_rows, ensure_ascii=False, separators=(",", ":"))
+        smoke_artifacts = build_import_artifacts(smoke_raw, snapshot=snapshot,
+                                                 target_width=compact_catalog["default_width"])
+        decoded = decode_c2(smoke_artifacts.c2_base64, snapshot.dictionary)
+        app._manual_import = True
+        app._last_import_report_revision = app._report_revision
+        app._show_artifacts(smoke_artifacts)
+        legacy = json.loads((LEGACY / "YKACompactCatalog.json").read_bytes())
+        rows = [[pool["key"], 0, 0] for pool in legacy["ordinary"]]
+        rows.extend([pool["key"], 0] for pool in legacy["background"])
+        old = build_import_artifacts(json.dumps(rows, separators=(",", ":")), snapshot=snapshot,
+                                     legacy=True, target_width=legacy["default_width"])
         smoke_qr = {}
         for kind in QR_KINDS:
-            image, metadata = export_qr(
-                kind,
-                smoke_artifacts.qr_payload(kind),
-            )
+            source = old if kind.startswith("C1 ") else smoke_artifacts
+            image, metadata = export_qr(kind, source.qr_payload(kind))
             smoke_qr[kind] = {
                 "version": metadata.version,
                 "ecc": metadata.error_correction,
@@ -2584,10 +3092,17 @@ def main() -> int:
                 "pool_catalog": POOL_CATALOG_PATH.is_file(),
                 "compact_catalog": COMPACT_CATALOG_PATH.is_file(),
                 "compact_registry": COMPACT_REGISTRY_PATH.is_file(),
+                "c1_dictionary": C1_DICTIONARY_PATH.is_file(),
+                "c1_dictionary_id": old.dictionary_id,
+                "c1_dictionary_version": old.dictionary_version,
                 "qr_kinds": list(QR_KINDS),
-                "import_layout": "raw-json + 2x2",
+                "import_layout": "C2 + QR + JSON + J1",
+                "config_version": snapshot.config_version,
+                "dictionary_version": snapshot.dictionary.dictionary_version,
+                "catalog_id": compact_catalog["catalog_id"],
+                "source_rows": len(smoke_rows), "c2_rows": len(json.loads(decoded)),
                 "compact_codec": smoke_artifacts.codec_id,
-                "compact_wire_bytes": len(smoke_artifacts.wire),
+                "c2_base64_chars": len(smoke_artifacts.c2_base64),
                 "qr_smoke": smoke_qr,
                 "capture_dependencies": _capture_dependency_smoke(),
                 "report_persistence": _report_persistence_smoke(),

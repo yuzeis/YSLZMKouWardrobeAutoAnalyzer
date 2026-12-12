@@ -27,7 +27,7 @@ NPCAP_DOWNLOAD_HOST = "npcap.com"
 
 
 def _npcap_candidates() -> tuple[Path, ...]:
-    windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    windows = Path(os.environ.get("WINDIR") or os.environ.get("SystemDrive", "C:") + "/Windows")
     return (
         windows / "System32" / "Npcap" / "wpcap.dll",
         windows / "System32" / "Npcap" / "Packet.dll",

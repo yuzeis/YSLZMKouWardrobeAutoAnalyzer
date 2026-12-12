@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import struct
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 from YKAProtocol import (
     GameMessage,
     ProtobufParseResult,
+    ProtocolDecodeError,
     parse_protobuf,
     protobuf_bytes,
     protobuf_varints,
@@ -77,9 +78,27 @@ def _repeated_int32(
             while position < len(packed):
                 value, position = read_protobuf_varint(packed, position)
                 values.append(_signed_int32(value))
-        except (EOFError, ValueError):
+        except (EOFError, ProtocolDecodeError):
             continue
     return tuple(values)
+
+
+def completed_draw_results(parsed: ProtobufParseResult) -> tuple[int, ...] | None:
+    counts = protobuf_varints(parsed, 5)
+    if len(counts) != 1 or not 0 < counts[0] <= 0x7FFFFFFF:
+        return None
+    if any(field.number == 6 and field.wire_type not in (0, 2) for field in parsed.fields):
+        return None
+    values = [_signed_int32(value) for value in protobuf_varints(parsed, 6)]
+    try:
+        for packed in protobuf_bytes(parsed, 6):
+            position = 0
+            while position < len(packed):
+                value, position = read_protobuf_varint(packed, position)
+                values.append(_signed_int32(value))
+    except (EOFError, ProtocolDecodeError):
+        return None
+    return tuple(values) if len(values) == counts[0] * 2 else None
 
 
 def _first_fixed32(
@@ -242,6 +261,7 @@ def _analyze_wardrobe(
                 "fragments": 0,
                 "complete": True,
                 "start_ordinal": ordinal,
+                "last_ordinal": ordinal,
                 "sources": set(),
                 "schema_revision": (
                     "current_field2" if detail_field == 2 else "legacy_field4"
@@ -249,6 +269,7 @@ def _analyze_wardrobe(
             },
         )
         batch["fragments"] += 1
+        batch["last_ordinal"] = ordinal
         batch["sources"].add(message.source)
         if not parsed.complete:
             batch["complete"] = False
@@ -263,7 +284,7 @@ def _analyze_wardrobe(
                     f"{detail_index} at {message.frame_offset}: {detail_error}"
                 )
                 batch["complete"] = False
-            if detail is not None:
+            if detail is not None and not detail_errors:
                 detail["source_command"] = GP_FASHION_INFO
                 detail["source_frame_offset"] = message.frame_offset
                 detail["stream_id"] = message.stream_id
@@ -432,6 +453,27 @@ def _analyze_wardrobe(
                 diy_status = "partial"
 
     snapshot_observed = selected_batch is not None
+    compatibility_candidates = [
+        batch
+        for batch in [*batches, *pending_by_connection.values()]
+        if batch["fashions"] or batch is selected_batch
+    ]
+    compatibility_batch = max(
+        compatibility_candidates,
+        key=lambda batch: (
+            int(batch.get("last_ordinal", batch.get("end_ordinal", -1))),
+            int(batch.get("start_ordinal", -1)),
+        ),
+        default=None,
+    )
+    if compatibility_batch is None and selected_batch is not None:
+        compatibility_batch = selected_batch
+    if compatibility_batch is selected_batch:
+        compatibility_fashions = dict(fashions)
+    elif compatibility_batch is not None:
+        compatibility_fashions = dict(compatibility_batch["fashions"])
+    else:
+        compatibility_fashions = {}
     if state_is_partial:
         status = "partial"
     elif snapshot_observed:
@@ -512,6 +554,21 @@ def _analyze_wardrobe(
             "diy_fashion": diy_snapshot_observed,
         },
         "fashions": [fashions[index] for index in sorted(fashions)],
+        "compatibility_fashions": [
+            compatibility_fashions[index]
+            for index in sorted(compatibility_fashions)
+        ],
+        "compatibility_fashion_count": len(compatibility_fashions),
+        "compatibility_snapshot_capture_id": (
+            compatibility_batch.get("capture_id")
+            if compatibility_batch is not None
+            else None
+        ),
+        "compatibility_snapshot_stream_id": (
+            compatibility_batch.get("stream_id")
+            if compatibility_batch is not None
+            else None
+        ),
         "incremental_fashion_indices": sorted(incremental_indices),
         "partial_fashion_indices": sorted(partial_fashion_indices),
         "deltas": delta_events,
@@ -727,6 +784,7 @@ def _analyze_photo_operate(
             field.number in {2, 3} and field.wire_type != 0
             for field in parsed.fields
         )
+        field7_seen = any(field.number == 7 for field in parsed.fields)
         op_type = op_types[0] if op_types else None
         errcode = errcodes[0] if errcodes else None
         triples: list[tuple[int, int, int]] = []
@@ -735,16 +793,21 @@ def _analyze_photo_operate(
         values: list[int] = []
         for value in protobuf_varints(parsed, 6):
             values.append(_signed_int32(value))
-        field_error = False
+        field_error = any(
+            (field.number == 6 and field.wire_type not in (0, 2))
+            or (field.number == 7 and field.wire_type != 0)
+            for field in parsed.fields
+        )
         for packed in protobuf_bytes(parsed, 6):
             position = 0
             try:
                 while position < len(packed):
                     value, position = read_protobuf_varint(packed, position)
                     values.append(_signed_int32(value))
-            except (EOFError, ValueError):
+            except (EOFError, ProtocolDecodeError):
                 valid = False
                 field_error = True
+        valid = valid and not field_error and (not field7_seen or len(values) >= 3)
         frame_ids: set[int] = set()
         if len(values) % 3:
             valid = False
@@ -780,13 +843,13 @@ def _analyze_photo_operate(
                 for item in triples
             ],
         })
-    snapshot_complete = (
-        len(responses) == 1
-        and op1_frames == 1
-        and valid_frames == 1
-        and not errors
-        and not duplicate_ids
-    )
+    selected = next((index for index in reversed(range(len(records)))
+                     if records[index]["complete"]), None)
+    snapshot_complete = selected is not None
+    evidence_messages = responses
+    if selected is not None:
+        records = [records[selected]]
+        evidence_messages = [responses[selected]]
     owned_tmp_ids = sorted({item["tmp_id"] for record in records if record["complete"] for item in record["triples"] if item["count"] > 0})
     matched_backgrounds = {
         background_catalog[str(tmp_id)]["key"]: {
@@ -798,13 +861,14 @@ def _analyze_photo_operate(
         if str(tmp_id) in background_catalog
     }
     return {
-        **_evidence_metadata(responses),
+        **_evidence_metadata(evidence_messages),
         "status": "unobserved" if not responses else ("observed_absent" if snapshot_complete and not any(r["triples"] for r in records) else ("observed_present" if snapshot_complete else "partial")),
         "observed_frames": len(responses),
         "complete_frames": valid_frames,
+        "ignored_frames": len(responses) - 1 if snapshot_complete else 0,
         "record_count": sum(len(r["triples"]) for r in records),
         "field6_value_count": sum(r["field6_value_count"] for r in records),
-        "duplicate_tmp_ids": sorted(duplicate_ids),
+        "duplicate_tmp_ids": [] if snapshot_complete else sorted(duplicate_ids),
         "source_command": GP_PHOTO_OPERATE_RE,
         "op_type": 1,
         "source_field": "gp_photo_operate_re.param3 (protobuf field 6 triples)",
@@ -821,7 +885,9 @@ def _analyze_photo_operate(
             "catalog_size": len(background_catalog),
         },
         "records": records,
-        "parse_errors": errors,
+        "parse_errors": [] if snapshot_complete else errors,
+        "ignored_parse_errors": errors if snapshot_complete else [],
+        "ignored_duplicate_tmp_ids": sorted(duplicate_ids) if snapshot_complete else [],
         "semantics": (
             "命令740 op_type=1的完整field6快照记录已拥有的拍照来源 lock_id；"
             "场景所有权必须用tmp_id直接匹配shot_cfg.Scene.lock_id，count>0表示拥有。"
@@ -840,6 +906,8 @@ def _analyze_lottery(
     ]
     draw_response_messages: list[GameMessage] = []
     pools: dict[int, dict[str, Any]] = {}
+    snapshot: GameMessage | None = None
+    draws_after_snapshot = 0
     draw_events: list[dict[str, Any]] = []
     parse_errors: list[str] = []
     snapshot_observed = False
@@ -855,13 +923,18 @@ def _analyze_lottery(
         op_type = _first_varint(parsed, 2)
         if op_type in {2, 4}:
             draw_response_messages.append(message)
-        if not parsed.complete:
+        operations = protobuf_varints(parsed, 2)
+        statuses = protobuf_varints(parsed, 3)
+        if (not parsed.complete or len(operations) > 1 or len(statuses) > 1
+                or any(field.number in (2, 3) and field.wire_type != 0
+                       for field in parsed.fields)):
             partial_response_messages += 1
             pool_state_is_partial = True
             if op_type in {2, 4}:
                 draw_state_is_partial = True
             parse_errors.append(
-                f"gp_luckydraw_operate_re at {message.frame_offset}: {parsed.error}"
+                f"gp_luckydraw_operate_re at {message.frame_offset}: "
+                f"{parsed.error or 'invalid operation or status'}"
             )
             continue
         if (_first_varint(parsed, 3, 0) or 0) != 0:
@@ -871,7 +944,9 @@ def _analyze_lottery(
             continue
 
         parsed_pools: list[dict[str, Any]] = []
-        nested_pool_error = False
+        nested_pool_error = any(
+            field.number == 7 and field.wire_type != 2 for field in parsed.fields
+        )
         for raw_pool in protobuf_bytes(parsed, 7):
             pool, error = _parse_pool_info(raw_pool)
             if error:
@@ -879,43 +954,43 @@ def _analyze_lottery(
                 parse_errors.append(
                     f"lottery pool_info at {message.frame_offset}: {error}"
                 )
-            if pool is not None and error is None:
+            if (pool is not None and error is None
+                    and pool["id"] > 0 and pool["amount"] is not None
+                    and pool["amount"] >= 0):
                 parsed_pools.append(pool)
+            else:
+                nested_pool_error = True
 
         if op_type == 1:
-            if nested_pool_error:
-                pool_state_is_partial = True
-            else:
-                pools = {}
-                for pool in parsed_pools:
-                    if pool["id"] in pools:
-                        duplicate_pool_ids.add(pool["id"])
-                        pool_state_is_partial = True
-                        continue
-                    pools[pool["id"]] = pool
-                snapshot_observed = True
-                if not duplicate_pool_ids:
-                    pool_state_is_partial = False
-        elif parsed_pools:
-            for pool in parsed_pools:
-                pools[pool["id"]] = pool
-            if nested_pool_error:
-                pool_state_is_partial = True
+            snapshot_observed = True
+            candidate_pools = {pool["id"]: pool for pool in parsed_pools}
+            duplicate_pool_ids = {
+                pool_id for pool_id, count in Counter(pool["id"] for pool in parsed_pools).items()
+                if count > 1
+            }
+            pool_state_is_partial = nested_pool_error or bool(duplicate_pool_ids)
+            if snapshot is None or not pool_state_is_partial:
+                pools = candidate_pools
+            if not pool_state_is_partial:
+                snapshot = message
+                draws_after_snapshot = 0
+        elif not operations and snapshot is None:
+            # Keep complete rows available to the existing SEA legacy recovery.
+            pools.update({pool["id"]: pool for pool in parsed_pools})
+            pool_state_is_partial |= nested_pool_error
 
         if op_type in {2, 4}:
-            values = _repeated_int32(parsed, 6)
+            values = completed_draw_results(parsed)
             requested_count = _first_varint(parsed, 5, 0) or 0
-            if (
-                nested_pool_error
-                or requested_count <= 0
-                or len(values) != requested_count * 2
-            ):
+            if values is None:
                 draw_state_is_partial = True
+                pool_state_is_partial = True
                 parse_errors.append(
-                    f"lottery draw at {message.frame_offset}: expected "
-                    f"{requested_count * 2} result values, got {len(values)}"
+                    f"lottery draw at {message.frame_offset}: invalid result for count {requested_count}"
                 )
                 continue
+            if snapshot is not None:
+                draws_after_snapshot += requested_count
             results = [
                 {"type": values[index], "id": values[index + 1]}
                 for index in range(0, len(values) - 1, 2)
@@ -956,7 +1031,7 @@ def _analyze_lottery(
         for pool_key in pool_keys:
             by_pool_key[pool_key] = amount
     historical_snapshot_complete = (
-        snapshot_observed and not duplicate_pool_ids and len(historical_counts) == len(pools)
+        snapshot is not None and not pool_state_is_partial
     )
     if pool_state_is_partial and responses:
         draw_status = "partial"
@@ -984,7 +1059,7 @@ def _analyze_lottery(
         history_status = "unobserved"
     pool_evidence = _evidence_metadata(responses)
     draw_evidence = _evidence_metadata(draw_response_messages)
-    draw_count_evidence = pool_evidence if historical_snapshot_complete else draw_evidence
+    draw_count_evidence = _evidence_metadata([snapshot]) if snapshot is not None else draw_evidence
     return {
         "draw_count": {
             **draw_count_evidence,
@@ -995,6 +1070,8 @@ def _analyze_lottery(
             "unmapped_by_pool_id": unmapped_by_pool_id,
             "observed_pool_count": len(historical_counts),
             "snapshot_complete": historical_snapshot_complete,
+            "snapshot_observed": snapshot_observed,
+            "draws_after_snapshot": draws_after_snapshot,
             "captured_draw_count": captured_draw_count,
             "scope": (
                 "server_pool_snapshot"
@@ -1002,7 +1079,7 @@ def _analyze_lottery(
                 else "capture_only"
             ),
             "evidence_messages": (
-                len(responses) if historical_snapshot_complete else len(draw_events)
+                1 if historical_snapshot_complete else 0
             ),
             "source_field": (
                 "gp_luckydraw_operate_re.pool_info.amount (protobuf field 5)"
@@ -1066,9 +1143,44 @@ def analyze_game_messages(
     by_id: dict[int, int] = defaultdict(int)
     for message in message_list:
         by_id[message.command_id] += 1
-    lottery = _analyze_lottery(message_list, lottery_catalog=lottery_catalog)
-    photo_info = _analyze_photo_info(message_list, photo_catalog=photo_catalog)
-    shot_src_unlocks = _analyze_photo_operate(message_list, photo_catalog=photo_catalog)
+    wardrobe = _analyze_wardrobe(message_list, wardrobe_ack_cursors)
+    strict_connection = (wardrobe.get("snapshot_capture_id"), wardrobe.get("snapshot_stream_id"))
+
+    compatibility_connection = (
+        wardrobe.get("compatibility_snapshot_capture_id"),
+        wardrobe.get("compatibility_snapshot_stream_id"),
+    )
+    evidence_connection = strict_connection if strict_connection != (None, None) else compatibility_connection
+    strict_messages = [
+        message for message in message_list
+        if (message.capture_id, message.stream_id) == evidence_connection
+    ] if evidence_connection != (None, None) else message_list
+    lottery = _analyze_lottery(strict_messages, lottery_catalog=lottery_catalog)
+    photo_info = _analyze_photo_info(strict_messages, photo_catalog=photo_catalog)
+    shot_src_unlocks = _analyze_photo_operate(strict_messages, photo_catalog=photo_catalog)
+
+    if compatibility_connection != (None, None):
+        compatibility_messages = [
+            message
+            for message in message_list
+            if (message.capture_id, message.stream_id) == compatibility_connection
+        ]
+    else:
+        # Programmatic callers predating flow identity still get deterministic
+        # compatibility data without inventing a connection assignment.
+        compatibility_messages = message_list
+    if compatibility_connection == evidence_connection:
+        compatibility_lottery = lottery
+        compatibility_shot_src_unlocks = shot_src_unlocks
+    else:
+        compatibility_lottery = _analyze_lottery(
+            compatibility_messages,
+            lottery_catalog=lottery_catalog,
+        )
+        compatibility_shot_src_unlocks = _analyze_photo_operate(
+            compatibility_messages,
+            photo_catalog=photo_catalog,
+        )
     return {
         "game_message_counts": {
             str(command_id): by_id[command_id] for command_id in sorted(by_id)
@@ -1079,8 +1191,8 @@ def analyze_game_messages(
             "pool_presence": lottery["pool_presence"],
             "photo_info": photo_info,
             "shot_src_unlocks": shot_src_unlocks,
-            "wardrobe_presence": _analyze_wardrobe(
-                message_list, wardrobe_ack_cursors
-            ),
+            "wardrobe_presence": wardrobe,
+            "compatibility_draw_count": compatibility_lottery["draw_count"],
+            "compatibility_shot_src_unlocks": compatibility_shot_src_unlocks,
         },
     }

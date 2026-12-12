@@ -1,9 +1,12 @@
-# YSLZM 紧凑导入码协议规范
+# YSLZM 历史 C1 紧凑导入码协议规范
 
-**版本**：v1.2-draft
+当前电脑版的 C2 格式见 [C2-WIRE-SPEC.md](C2-WIRE-SPEC.md)。以下内容仅用于旧 C1、J1 和 Base4096 兼容。
+
+**版本**：v1.3-rc4-pc
 **头部布局版本**：H1
 **日期**：2026-07-20
-**状态**：Python 参考实现已完成。v1.2 在 v1.1 的 C1 基础上增加累计抽数 codec、J1 压缩原始 JSON 和本地二维码输出。
+**状态**：Python 参考实现已完成。PC ver1.3-rc4 兼容实现保留 codec 0..3 历史 wire，
+并增加 codec 4、独立签名字典、J1 压缩原始 JSON 和本地二维码输出。
 
 本文档使用规范性关键词：**必须**（MUST）、**禁止**（MUST NOT）、**应当**（SHOULD）、**可以**（MAY）。标注 *informative* 的内容不构成一致性要求。
 
@@ -38,7 +41,7 @@
 +--------------------------------------------------+
 | Wire 层  9-byte 强制头 + payload                 |
 +--------------------------------------------------+
-| Codec 层  C1（codec 0 / 1 / 2 / 3）              |
+| Codec 层  C1（codec 0 / 1 / 2 / 3 / 4）          |
 +--------------------------------------------------+
 | Catalog 层  静态字典（不在 wire 中传输）         |
 +--------------------------------------------------+
@@ -143,14 +146,42 @@ RR：    2 位修订号，00 .. 99
 | 1 | C1 + 背景位图（累计抽数全为 0） |
 | 2 | C1 + 累计抽数（不含背景段） |
 | 3 | C1 + 累计抽数 + 背景位图 |
-| 4 .. 254 | 保留，解码器**必须**拒绝 |
+| 4 | C1-D2-OE-v1 优化编码（使用独立字典） |
+| 5 .. 254 | 保留，解码器**必须**拒绝 |
 | 255 | 扩展逃逸：payload 前 2 bytes 为扩展 codec 编号；当前**必须**拒绝 |
 
-输入包含至少一个正抽数时**必须**使用 codec 2 或 3，否则**必须**使用 codec 0 或 1。输入包含背景段时**必须**使用奇数 codec，否则**必须**使用偶数 codec。同一 wire **禁止**部分背景。codec 2 / 3 的非零池数量必须大于 0，借此保证唯一表示。
+对于 legacy C1（codec 0..3），输入包含至少一个正抽数时使用 codec 2 或 3，
+否则使用 codec 0 或 1；输入包含背景段时使用奇数 codec，否则使用偶数 codec。
+PC 编码器会同时尝试 legacy 与 codec 4，严格较短时选择 codec 4，长度相等时保留
+legacy 表示。codec 0..3 的历史 wire 必须继续可解码。codec 4 使用独立字典，
+不适用本节 legacy 的抽数/背景选择规则。
 
 payload 内**禁止**出现方案选择位、schema 版本、坐标规则版本、payload 长度字段或内部 magic。payload 字节长度恒等于 wire 总长减 9。
 
-### 4.4 语义解耦
+PC ver1.3-rc4 参考实现固定使用 catalog `00000103`。codec 4 的字典不嵌入 wire，
+而由独立签名文件 `DatAnDict/YKAC1Dictionary.json`（字典 v3）提供；配置文件为
+签名 config v4。解码器必须按 catalog ID 精确选择字典，禁止回退到其他 catalog。
+
+### 4.4 PC 兼容模式（informative）
+
+PC GUI 默认开启兼容模式。只要同一 TCP 流中存在成功解码的衣柜证据，导出器即可
+生成 329 行固定格式；缺失或冲突字段写入 `0`。兼容模式不会放宽本地目录结构、
+签名配置、catalog 完整性或真实证据检查；没有真实衣柜证据时必须拒绝生成。关闭
+兼容模式后使用严格快照门禁。GUI 只使用采集开始时锁定的签名配置快照；低层库
+API 的 catalog 信任边界由调用方负责。该模式是 PC 导入策略，不改变 wire 编解码规范。
+
+PCAP 重组以 IPv4 `total length` 或 IPv6 `payload length` 计算真实 TCP 载荷，链路层
+Padding 不属于 TCP 数据。若重组存在真实缺口，解析器只允许消费首个缺口前的连续
+完整帧，并在报告中保留缺失字节与 `partial` 状态；缺口不得零填，也不得跨越拼接。
+
+| 检查项 | 兼容模式 | 严格模式 |
+|---|---|---|
+| 真实衣柜证据 | 必须 | 必须 |
+| ACK 与快照完整性 | 不作为导出门禁 | 必须通过 |
+| 缺失字段 | 写入 `0` | 保持未知并拒绝导出 |
+| GUI 签名配置与 catalog 校验 | 必须 | 必须 |
+
+### 4.5 语义解耦
 
 C1 的状态编码与三态模式**必须**保持无耦合：**禁止**任何基于“某状态必然蕴含 ALL”之类游戏语义的字段省略。此类优化只能定义为新的 codec_id，且蕴含关系**必须**写入对应 catalog。
 
@@ -257,8 +288,8 @@ width_offset        override = 1 时：11 bits
 histogram_rank      truncated(h, C(P + R - 1, R - 1))
 sequence_rank       truncated(q, Nseq)
 subset 流           §9
-draw 流             仅 codec 2 / 3：§10.1
-background 位图     仅 codec 1 / 3：§10.2
+draw 流             仅 legacy codec 2 / 3：§10.1
+background 位图     仅 legacy codec 1 / 3：§10.2
 补齐                §6
 ```
 
@@ -359,7 +390,7 @@ def rank_sequence(statuses, c):
 
 ## 10. 累计抽数与背景
 
-### 10.1 累计抽数（codec 2 / 3）
+### 10.1 累计抽数（legacy codec 2 / 3）
 
 设 `d[i]` 为普通池 `i` 的累计抽数，必须是 `0 .. 9007199254740991` 的整数。令非零索引升序列表为 `D`，`m = len(D)`。编码顺序为：
 
@@ -369,9 +400,9 @@ truncated(rank_combination(P, m, D), C(P, m))
 对 D 中每个索引，按顺序写入 gamma(d[i])
 ```
 
-正整数 `v` 的 Elias gamma 编码为 `floor(log2(v))` 个 `0`，随后写 `v` 的完整二进制表示。解码器必须拒绝超过 JavaScript 安全整数上限的结果。codec 2 / 3 中 `m = 0` 属于非规范表示，必须通过重编码比较拒绝。codec 0 / 1 不含本段，全部累计抽数重建为 `0`。
+正整数 `v` 的 Elias gamma 编码为 `floor(log2(v))` 个 `0`，随后写 `v` 的完整二进制表示。解码器必须拒绝超过 JavaScript 安全整数上限的结果。legacy codec 2 / 3 中 `m = 0` 属于非规范表示，必须通过重编码比较拒绝。legacy codec 0 / 1 不含本段，全部累计抽数重建为 `0`。
 
-### 10.2 背景位图（codec 1 / 3）
+### 10.2 背景位图（legacy codec 1 / 3）
 
 在抽数段之后（若有）、补齐之前追加 `B` bits：
 
@@ -439,12 +470,12 @@ bit i = catalog 背景顺序第 i 项的状态（0 / 1）
  1. 传输层自动识别并解码（§14），得到精确的 wire 字节序列
  2. 要求 wire 长度 >= 9
  3. 读取并校验 8 个 BCD nibble
- 4. 读取 codec_id；不在 {0, 1, 2, 3} 内则失败
+ 4. 读取 codec_id；不在 {0, 1, 2, 3, 4} 内则失败
  5. 提取 crc32
  6. 按 §5 重算 CRC；不符立即失败
  7. 以 catalog_id 精确查找 catalog
  8. 未找到则硬失败或提示下载；禁止回退
- 9. 按 §7–§10 解码 payload，执行全部规范性校验
+ 9. codec 4 按独立字典与 codec 4 规范解码；codec 0..3 按 §7–§10 解码 payload，并执行全部规范性校验
 10. 用解码结果重新编码，与输入 wire 逐字节比较；不符则拒绝
 11. 输出 canonical JSON（§11）
 ```
@@ -455,7 +486,7 @@ CRC 先于查字典与 payload 解析，用于区分“数据损坏”与“本�
 
 ```text
 BCD nibble 含 0xA..0xF
-codec_id 不在 {0, 1, 2, 3}
+codec_id 不在 {0, 1, 2, 3, 4}
 CRC 不符
 catalog_id 未注册
 width_offset 越界，或 override 值等于 default_width
@@ -466,7 +497,7 @@ MIXED 的 k = 0、k = n，或组合排名 >= C(n, k)
 RAW 位图全 0 或全 1
 违反 RAW / COMB 择短或平局规则
 抽数非零索引排名越界，gamma 提前耗尽或抽数超过安全整数
-codec 2 / 3 的非零抽数池数量为 0
+legacy codec 2 / 3 的非零抽数池数量为 0
 位流提前耗尽或存在多余数据
 补位非 0
 重编码与输入不一致
@@ -529,7 +560,7 @@ DEFLATE 必须使用 zlib level 9、无 zlib/gzip 外壳的原始数据流。Bas
 
 ## 15. 一致性要求
 
-1. **解码器**：必须支持 codec 0 / 1 / 2 / 3、J1、T1 与 T2；必须实现 §13 全部步骤与 §13.1 全部拒绝项。
+1. **解码器**：必须支持 codec 0 / 1 / 2 / 3 / 4、J1、T1 与 T2；必须实现 §13 全部步骤与 §13.1 全部拒绝项。codec 4 还必须校验独立签名字典。
 2. **编码器**：必须实现 §7–§10 全部规则，只输出 canonical 表示；同一输入在任何平台**必须**产生逐字节相同的 wire。
 3. **部署门槛**：C1 在通过 §16 测试集之前**禁止**发布。
 
@@ -553,7 +584,8 @@ k = 1、k = n - 1、k = n / 2
 RAW 与 COMB 各自胜出的样本、二者等长的平局样本
 width_override 两个分支，含 override 值 = default_width 的拒绝样本
 背景位图全 0、全 1、混合（codec 1）
-抽数全 0、单个非零、多个非零、最大安全整数及 codec 2 / 3
+抽数全 0、单个非零、多个非零、最大安全整数及 legacy codec 2 / 3
+codec 4 字典签名、catalog 精确匹配、canonical 重编码和历史 codec 0..3 回归
 wire 每一个 bit 位置的单 bit 翻转均被拒绝
 CRC check 值与跨端 CRC 向量
 坐标测试向量双端一致（§12）
@@ -567,17 +599,14 @@ Rust 与 JS 对同一输入的 wire 逐字节比对
 
 ## 附录 A（informative）：当前 catalog 参数与长度估算
 
-当前 catalog 参数：catalog_id = `00000101`，P = 203，R = 11，B = 126，default_width = 261，已核验槽位 = 1571。
+当前 PC catalog 参数：catalog_id = `00000103`，P = 203，R = 11，B = 126，default_width = 261，已核验槽位 = 1571。
 
-| 项 | payload | wire（+9B 头） | T1 Base64 | T2 码元（含哨兵） |
-|---|---:|---:|---:|---:|
-| 当前账号实测（codec 3） | 395 B | 404 B | 540 | 270 |
-
-同一样本的规范原始 JSON 为 9539 UTF-8 bytes；J1 为 3572 个字符。以上实测只作为尺寸基线，不属于协议固定测试向量。
+真实账号尺寸取决于抓到的衣柜状态和目录内容；实现应以实际 wire 和传输编码结果为准，
+不对导入码长度作固定承诺。
 
 对语义编码后的 payload 追加通用压缩器（gzip / zstd / Brotli）无收益，实测均反而变长。
 
-## 附录 B（informative）：v1.1 相对 v1.0 的变更
+## 附录 B（informative）：v1.1 相对 v1.0 的历史变更（不覆盖 PC rc4）
 
 1. codec 层收敛为单一 C1：删除 wire 层的 C0 Legacy / C0 Hybrid 与编码器多方案择短；codec_id 重编号为 0（C1）与 1（C1 + 背景）。C0 Legacy 降级为内部测试 oracle（§16.1）。
 2. catalog_id 采用统一版本号方案：6 位游戏版本段 + 2 位修订号；修订号承接同一游戏版本内的字典勘误与渐进核验，保住快照唯一性。
@@ -589,4 +618,11 @@ Rust 与 JS 对同一输入的 wire 逐字节比对
 1. 分配 codec 2 / 3，完整承载普通池累计抽数；codec 0 / 1 保持原语法。
 2. 增加 J1 压缩原始 JSON，供不依赖 catalog 的本地保存和二维码输出。
 3. 规定二维码只承载 J1 / T1 / T2，不保留原始 JSON 选项。
-4. 记录 Python 参考实现目录 `00000101` 与当前真实样本尺寸基线。
+4. 记录 Python 参考实现目录 `00000103` 与当前真实样本尺寸基线。
+
+## 附录 D（informative）：PC ver1.3-rc4 兼容实现
+
+PC 编码器保留 legacy codec 0..3 的跨版本读取能力，并在本地可用时尝试 codec 4。
+codec 4 使用 `YKAC1Dictionary.json` 的签名 catalog 条目；目录或签名校验失败时
+不得静默使用其他 catalog。编码器只在 codec 4 严格更短时选择它，平局保留 legacy，
+因此旧导入码仍可被当前 PC 端解码。

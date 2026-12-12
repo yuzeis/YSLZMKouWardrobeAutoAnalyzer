@@ -7,6 +7,15 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from YKACompatibilityMode import (
+    RELAXABLE_BLOCKERS,
+    apply_compatibility_mode,
+    has_wardrobe_evidence,
+    is_compatibility_report,
+    report_blockers,
+    valid_standard_fashion,
+)
+
 
 STATUS_TO_CODE = {
     "未抽齐": 0,
@@ -90,6 +99,7 @@ class ImportResult:
     observed_draw_source_pool_count: int = 0
     unmapped_server_draw_pool_count: int = 0
     draw_evidence_level: str = "none"
+    compatibility_mode_applied: bool = False
 
 
 @dataclass(frozen=True)
@@ -182,9 +192,13 @@ def _shot_src_snapshot_ids(value: Any) -> tuple[set[int], bool]:
         or value.get("source_field")
         != "gp_photo_operate_re.param3 (protobuf field 6 triples)"
         or type(value.get("observed_frames")) is not int
-        or value["observed_frames"] != 1
+        or value["observed_frames"] < 1
         or type(value.get("complete_frames")) is not int
-        or value["complete_frames"] != 1
+        or not 1 <= value["complete_frames"] <= value["observed_frames"]
+        or (value["observed_frames"] > 1 and (
+            type(value.get("ignored_frames")) is not int
+            or value["ignored_frames"] != value["observed_frames"] - 1
+        ))
         or type(value.get("record_count")) is not int
         or value["record_count"] < 0
         or type(value.get("field6_value_count")) is not int
@@ -517,6 +531,9 @@ def _draw_counts_for_catalog(
     if not isinstance(draw_evidence, dict):
         return DrawCountImport({}, 0, 0, "none", False, "unobserved")
 
+    if type(draw_evidence.get("draws_after_snapshot")) is int and draw_evidence["draws_after_snapshot"] > 0:
+        raise ImportDataError("最近的737抽数快照之后已抽卡，拒绝使用过期抽数")
+
     status = str(draw_evidence.get("status") or "unobserved")
     evidence_level = str(draw_evidence.get("evidence_level") or "none")
     snapshot_usable = (
@@ -723,6 +740,35 @@ def _recover_sea_draw_snapshot(
     return recovered
 
 
+def _wardrobe_catalog_binding(
+    wardrobe: dict[str, Any], frozen_game_catalog: dict[str, Any],
+) -> tuple[str, int, bool]:
+    catalog = wardrobe.get("catalog")
+    fallback = catalog is None or (
+        isinstance(catalog, dict)
+        and catalog.get("status") in ("decode_error", "unavailable")
+    )
+    if not fallback and (not isinstance(catalog, dict) or catalog.get("status") != "loaded"):
+        raise ImportDataError("报告没有可核验的静态服装目录")
+    binding = frozen_game_catalog if fallback else catalog
+    catalog_sha256 = binding.get("sha256")
+    catalog_count = binding.get("fashion_catalog_count")
+    frozen_count = frozen_game_catalog.get("fashion_catalog_count")
+    if (
+        not isinstance(catalog_sha256, str) or not catalog_sha256
+        or type(catalog_count) is not int or catalog_count <= 0
+    ):
+        raise ImportDataError("冻结卡池目录的游戏服装版本无效" if fallback else "报告的静态服装目录版本无效")
+    if catalog_sha256.upper() != frozen_game_catalog["sha256"].upper():
+        raise ImportDataError("报告与卡池目录使用的游戏服装版本不同，拒绝生成")
+    if type(frozen_count) is not int or catalog_count != frozen_count:
+        raise ImportDataError("报告与卡池目录的服装总数不同，拒绝生成")
+    expected_count = wardrobe.get("standard_fashion_count")
+    if type(expected_count) is int and expected_count > catalog_count:
+        raise ImportDataError("衣柜数量超过卡池目录服装总数，拒绝生成")
+    return catalog_sha256.upper(), catalog_count, fallback
+
+
 def _wardrobe_evidence_from_report(
     report: dict[str, Any], frozen_game_catalog: dict[str, Any]
 ) -> WardrobeEvidence:
@@ -736,10 +782,10 @@ def _wardrobe_evidence_from_report(
     if not isinstance(wardrobe, dict):
         raise ImportDataError("报告缺少 wardrobe_presence")
 
-    if not bool(wardrobe.get("snapshot_complete")) or not bool(
-        wardrobe.get("standard_wardrobe_complete")
-    ):
+    if wardrobe.get("snapshot_complete") is not True or wardrobe.get("standard_wardrobe_complete") is not True:
         raise ImportDataError("衣柜快照不完整，拒绝生成会覆盖小程序账号的导入码")
+    if not has_wardrobe_evidence(report):
+        raise ImportDataError("未抓到可解析的衣柜数据，无法生成导入码")
 
     fashions = wardrobe.get("fashions")
     if not isinstance(fashions, list):
@@ -776,36 +822,9 @@ def _wardrobe_evidence_from_report(
             f"衣柜数量自检失败：列表 {len(owned)}，报告摘要 {expected_count}"
         )
 
-    catalog = wardrobe.get("catalog")
-    catalog_fallback_used = False
-    if isinstance(catalog, dict) and catalog.get("status") == "loaded":
-        catalog_sha256 = catalog.get("sha256")
-        catalog_fashion_count = catalog.get("fashion_catalog_count")
-        if (
-            not isinstance(catalog_sha256, str)
-            or not isinstance(catalog_fashion_count, int)
-            or isinstance(catalog_fashion_count, bool)
-            or catalog_fashion_count <= 0
-        ):
-            raise ImportDataError("报告的静态服装目录版本无效")
-    elif catalog is None or (
-        isinstance(catalog, dict)
-        and catalog.get("status") in {"decode_error", "unavailable"}
-    ):
-        catalog_sha256 = frozen_game_catalog.get("sha256")
-        catalog_fashion_count = frozen_game_catalog.get("fashion_catalog_count")
-        if (
-            not isinstance(catalog_sha256, str)
-            or not isinstance(catalog_fashion_count, int)
-            or isinstance(catalog_fashion_count, bool)
-            or catalog_fashion_count <= 0
-        ):
-            raise ImportDataError("冻结卡池目录的游戏服装版本无效")
-        if expected_count > catalog_fashion_count:
-            raise ImportDataError("完整衣柜数量超过冻结目录总数，拒绝回退生成")
-        catalog_fallback_used = True
-    else:
-        raise ImportDataError("报告没有可核验的静态服装目录")
+    catalog_sha256, catalog_fashion_count, catalog_fallback_used = _wardrobe_catalog_binding(
+        wardrobe, frozen_game_catalog
+    )
 
     return WardrobeEvidence(
         generated_at=str(report.get("generated_at") or ""),
@@ -1133,6 +1152,340 @@ def validate_import_code(
             )
 
 
+def _compatibility_wardrobe_values(
+    wardrobe: dict[str, Any], warnings: list[str]
+) -> tuple[frozenset[int], dict[int, dict[str, int | None]]]:
+    raw = wardrobe.get("compatibility_fashions")
+    if not isinstance(raw, list):
+        raw = wardrobe.get("fashions")
+    if not isinstance(raw, list):
+        warnings.append("衣柜服装列表缺失，普通池状态按 0 输出。")
+        return frozenset(), {}
+
+    owned: set[int] = set()
+    records: dict[int, dict[str, int | None]] = {}
+    for fashion in raw:
+        if not valid_standard_fashion(fashion):
+            continue
+        fashion_id = fashion.get("fashion_index", fashion.get("fashion_id"))
+        owned_value = fashion.get("owned")
+        ui_owned_value = fashion.get("ui_owned")
+        if ui_owned_value is None:
+            continue
+        if owned_value and ui_owned_value:
+            owned.add(fashion_id)
+            records[fashion_id] = {
+                "fashion_index": fashion_id,
+                "unlocked_plate_count": _ensure_int_or_none(
+                    fashion.get("unlocked_plate_count")
+                ),
+                "unlocked_plate_mask": _ensure_int_or_none(
+                    fashion.get("unlocked_plate_mask")
+                ),
+                "evolution": _ensure_int_or_none(fashion.get("evolution")),
+                "modeling_unlock_mask": _ensure_int_or_none(
+                    fashion.get("modeling_unlock_mask")
+                ),
+            }
+        else:
+            owned.discard(fashion_id)
+            records.pop(fashion_id, None)
+    return frozenset(owned), records
+
+
+def _compatibility_draw_counts(
+    coverage: dict[str, Any],
+    pools: list[dict[str, Any]],
+    warnings: list[str],
+) -> DrawCountImport:
+    draw = coverage.get("compatibility_draw_count")
+    if not isinstance(draw, dict):
+        draw = coverage.get("draw_count")
+    if not isinstance(draw, dict):
+        warnings.append("未观测到抽数快照，普通池抽数按 0 输出。")
+        return DrawCountImport({}, 0, 0, "compatibility", False, "unobserved")
+
+    ordinary = [pool for pool in pools if not _is_background_pool(pool)]
+    known_keys = {pool["key"] for pool in ordinary}
+    keys_by_id: dict[str, list[str]] = {}
+    for pool in ordinary:
+        pool_id = pool.get("lottery_pool_id")
+        if isinstance(pool_id, int) and not isinstance(pool_id, bool) and pool_id > 0:
+            keys_by_id.setdefault(str(pool_id), []).append(pool["key"])
+
+    output: dict[str, int] = {}
+    observed_source_count = 0
+    unmapped_source_count = 0
+    by_pool_id = draw.get("by_pool_id")
+    if isinstance(by_pool_id, dict):
+        for raw_id, raw_value in by_pool_id.items():
+            if not isinstance(raw_id, str):
+                continue
+            try:
+                pool_id = int(raw_id)
+            except ValueError:
+                continue
+            if pool_id <= 0 or str(pool_id) != raw_id:
+                continue
+            if (
+                not isinstance(raw_value, int)
+                or isinstance(raw_value, bool)
+                or not 0 <= raw_value <= MAX_SAFE_INTEGER
+            ):
+                continue
+            observed_source_count += 1
+            mapped = keys_by_id.get(raw_id)
+            if not mapped:
+                unmapped_source_count += 1
+                continue
+            for pool_key in mapped:
+                output[pool_key] = raw_value
+
+    by_pool_key = draw.get("by_pool_key")
+    if isinstance(by_pool_key, dict):
+        for pool_key, raw_value in by_pool_key.items():
+            if pool_key not in known_keys or pool_key in output:
+                continue
+            if (
+                isinstance(raw_value, int)
+                and not isinstance(raw_value, bool)
+                and 0 <= raw_value <= MAX_SAFE_INTEGER
+            ):
+                output[pool_key] = raw_value
+
+    if not output:
+        warnings.append("抽数快照缺失或冲突，普通池抽数按 0 输出。")
+    return DrawCountImport(
+        by_pool_key=output,
+        observed_source_pool_count=observed_source_count,
+        unmapped_source_pool_count=unmapped_source_count,
+        evidence_level="compatibility",
+        snapshot_usable=bool(output),
+        status=str(draw.get("status") or "partial"),
+    )
+
+
+def _compatibility_shot_src_ids(
+    coverage: dict[str, Any], warnings: list[str]
+) -> set[int]:
+    shot = coverage.get("compatibility_shot_src_unlocks")
+    if not isinstance(shot, dict):
+        shot = coverage.get("shot_src_unlocks")
+    records = shot.get("records") if isinstance(shot, dict) else None
+    if not isinstance(records, list):
+        warnings.append("背景快照缺失，背景所有权按 0 输出。")
+        return set()
+
+    latest: dict[int, int] = {}
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or record.get("complete") is not True
+            or record.get("source_command") != 740
+            or record.get("op_type") != 1
+            or record.get("field6_error") is True
+        ):
+            continue
+        errcode = record.get("errcode")
+        if errcode is not None and (
+            not isinstance(errcode, int)
+            or isinstance(errcode, bool)
+            or errcode != 0
+        ):
+            continue
+        triples = record.get("triples")
+        if not isinstance(triples, list):
+            continue
+        decoded: dict[int, int] = {}
+        valid = True
+        for triple in triples:
+            if not isinstance(triple, dict):
+                valid = False
+                break
+            tmp_id = triple.get("tmp_id", triple.get("id"))
+            count = triple.get("count")
+            unlock_time = triple.get("unlock_time")
+            if (
+                not isinstance(tmp_id, int)
+                or isinstance(tmp_id, bool)
+                or not 0 < tmp_id <= 0x7FFFFFFF
+                or not isinstance(count, int)
+                or isinstance(count, bool)
+                or not 0 <= count <= 0x7FFFFFFF
+                or not isinstance(unlock_time, int)
+                or isinstance(unlock_time, bool)
+                or not 0 <= unlock_time <= 0x7FFFFFFF
+                or tmp_id in decoded
+            ):
+                valid = False
+                break
+            decoded[tmp_id] = count
+        if valid:
+            latest.update(decoded)
+    if not latest:
+        warnings.append("背景资源记录缺失或冲突，背景所有权按 0 输出。")
+    return {tmp_id for tmp_id, count in latest.items() if count > 0}
+
+
+def _generate_compatibility_import_code(
+    report: dict[str, Any],
+    catalog: dict[str, Any],
+    target_image_width_px: int,
+) -> ImportResult:
+    coverage = report.get("data_coverage")
+    wardrobe = coverage.get("wardrobe_presence") if isinstance(coverage, dict) else None
+    if not isinstance(coverage, dict) or not isinstance(wardrobe, dict):
+        raise ImportDataError("报告缺少可解析的衣柜数据")
+    _wardrobe_catalog_binding(wardrobe, catalog["game_catalog"])
+
+    warnings = [
+        "兼容模式已开启：未采集到的值按 0 输出，"
+        "同一衣柜记录采用最后一个成功解码的有效值。"
+    ]
+    owned, fashion_records = _compatibility_wardrobe_values(wardrobe, warnings)
+    pools = catalog["pools"]
+    draw_import = _compatibility_draw_counts(coverage, pools, warnings)
+    shot_ids = _compatibility_shot_src_ids(coverage, warnings)
+    known_keys = {pool["key"] for pool in pools}
+    known_background_keys = {
+        pool["key"] for pool in pools if _is_background_pool(pool)
+    }
+
+    records: list[ImportRecord] = []
+    complete_piece_pool_count = 0
+    unresolved_piece_keys: list[str] = []
+    unresolved_status_keys: list[str] = []
+    mapped_piece_count = 0
+    marked_owned_piece_count = 0
+    owned_main_count = 0
+    full_set_count = 0
+    missing_main_count = 0
+    background_pool_count = 0
+    observed_draw_count = 0
+
+    for pool in pools:
+        if _is_background_pool(pool):
+            background_pool_count += 1
+            shot_src_ids = pool.get("shot_src_ids")
+            value = int(
+                isinstance(shot_src_ids, list)
+                and any(
+                    isinstance(item, int)
+                    and not isinstance(item, bool)
+                    and item in shot_ids
+                    for item in shot_src_ids
+                )
+            )
+            records.append(
+                ImportRecord(
+                    pool_key=pool["key"],
+                    draw_count=value,
+                    status_code=0,
+                    background=True,
+                )
+            )
+            continue
+
+        complete_piece_mapping = (
+            pool.get("piece_mapping_confidence") == "verified_complete"
+        )
+        if complete_piece_mapping:
+            complete_piece_pool_count += 1
+            mapped_piece_count += len(pool.get("piece_marks", []))
+        else:
+            unresolved_piece_keys.append(pool["key"])
+
+        owned_marks = _owned_marks(pool, owned)
+        try:
+            mark_points = (
+                _mark_coordinates(pool, owned_marks, target_image_width_px)
+                if complete_piece_mapping
+                else ()
+            )
+        except (ImportDataError, KeyError, TypeError, ValueError):
+            mark_points = ()
+        marked_owned_piece_count += len(mark_points)
+
+        main_known = pool.get("mapping_confidence") in VERIFIED_MAPPING_LEVELS
+        main_owned = _main_item_owned(pool, owned)
+        if main_owned:
+            owned_main_count += 1
+        elif main_known:
+            missing_main_count += 1
+        full_set = _full_set_owned(pool, owned_marks, owned)
+        if full_set:
+            full_set_count += 1
+
+        status_code = STATUS_TO_CODE["未抽齐"]
+        if main_owned and _status_metadata_complete(pool):
+            try:
+                status_code = _infer_pool_status(
+                    pool,
+                    owned=owned,
+                    fashion_records=fashion_records,
+                    full_set=full_set,
+                )
+            except (ImportDataError, KeyError, TypeError, ValueError):
+                unresolved_status_keys.append(pool["key"])
+        elif main_owned or not main_known:
+            unresolved_status_keys.append(pool["key"])
+
+        draw_count = draw_import.by_pool_key.get(pool["key"], 0)
+        if pool["key"] in draw_import.by_pool_key:
+            observed_draw_count += 1
+        records.append(
+            ImportRecord(
+                pool_key=pool["key"],
+                draw_count=draw_count,
+                status_code=status_code,
+                mark_points=mark_points,
+            )
+        )
+
+    code = json.dumps(
+        [record.to_row() for record in records],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    validate_import_code(
+        code,
+        known_keys,
+        known_background_keys,
+        require_all_known_keys=True,
+    )
+    ordinary_pool_count = len(records) - background_pool_count
+    if unresolved_piece_keys:
+        warnings.append(
+            f"{len(unresolved_piece_keys)} 个卡池缺少完整槽位映射，坐标留空。"
+        )
+    if unresolved_status_keys:
+        warnings.append(
+            f"{len(unresolved_status_keys)} 个卡池状态无法完整推导，按 0 输出。"
+        )
+    return ImportResult(
+        code=code,
+        records=tuple(records),
+        catalog_pool_count=len(pools),
+        complete_piece_pool_count=complete_piece_pool_count,
+        unresolved_piece_pool_count=len(unresolved_piece_keys),
+        mapped_piece_count=mapped_piece_count,
+        marked_owned_piece_count=marked_owned_piece_count,
+        owned_main_count=owned_main_count,
+        full_set_count=full_set_count,
+        missing_main_count=missing_main_count,
+        unresolved_status_pool_count=len(unresolved_status_keys),
+        target_image_width_px=target_image_width_px,
+        warnings=tuple(warnings),
+        unobserved_draw_count=ordinary_pool_count - observed_draw_count,
+        observed_draw_pool_count=observed_draw_count,
+        background_pool_count=background_pool_count,
+        observed_draw_source_pool_count=draw_import.observed_source_pool_count,
+        unmapped_server_draw_pool_count=draw_import.unmapped_source_pool_count,
+        draw_evidence_level=draw_import.evidence_level,
+        compatibility_mode_applied=True,
+    )
+
+
 def generate_import_code_from_report(
     report: dict[str, Any],
     catalog_path: Path | dict[str, Any],
@@ -1140,8 +1493,9 @@ def generate_import_code_from_report(
     target_image_width_px: int = 261,
     background_ownership: dict[str, bool | int] | None = None,
     allow_unresolved_status: bool = False,
+    compatibility_mode: bool = True,
 ) -> ImportResult:
-    """Generate a complete WeChat import code from a validated report mapping."""
+    """Generate a compatibility import by default; pass False for strict gates."""
     if not isinstance(report, dict):
         raise ImportDataError("报告根节点必须是对象")
     if background_ownership is not None:
@@ -1154,6 +1508,33 @@ def generate_import_code_from_report(
         raise ImportDataError("详情图显示宽度必须是 120 到 1200 的整数")
 
     catalog = load_pool_catalog(catalog_path)
+    blockers = report_blockers(report)
+    hard_blockers = [reason for reason in blockers if reason not in RELAXABLE_BLOCKERS]
+    if hard_blockers:
+        errors = {
+            "protocol_unreadable": "协议解码失败",
+            "target_protocol_not_observed": "未观测到游戏协议",
+            "opcode_mapping_ambiguous": "协议命令映射存在歧义",
+            "opcode_mapping_unvalidated": "协议命令映射未验证",
+            "account_identity_conflicted": "采集中的账号身份冲突",
+            "catalog_metadata_unavailable_or_incompatible": "报告没有可核验的静态服装目录",
+            "wardrobe_evidence_unavailable": "未抓到可解析的衣柜数据",
+        }
+        raise ImportDataError("拒绝生成导入码：" + "、".join(errors.get(reason, reason) for reason in hard_blockers))
+    if compatibility_mode:
+        if not has_wardrobe_evidence(report):
+            raise ImportDataError("未抓到可解析的衣柜数据，无法生成兼容导入码")
+        projected = apply_compatibility_mode(report)
+        # A complete capture can still have source-only pools with no supported
+        # ownership mapping. The phone keeps those rows in JSON but omits them in C2.
+        unmapped_exclusion = any(
+            pool.get("c2_excluded_reason") and pool.get("mapping_confidence") not in VERIFIED_MAPPING_LEVELS
+            for pool in catalog["pools"]
+        )
+        if is_compatibility_report(projected) or unmapped_exclusion:
+            return _generate_compatibility_import_code(projected, catalog, target_image_width_px)
+    elif isinstance(report.get("verdict"), dict) and blockers:
+        raise ImportDataError("报告证据不完整，拒绝生成严格导入码：" + "、".join(blockers))
     game_catalog = catalog["game_catalog"]
     evidence = _wardrobe_evidence_from_report(report, game_catalog)
     coverage = report.get("data_coverage", {})
@@ -1164,16 +1545,6 @@ def generate_import_code_from_report(
     shot_ids, shot_snapshot_ok = _shot_src_snapshot_ids(
         coverage.get("shot_src_unlocks") if isinstance(coverage, dict) else None
     )
-    catalog_sha256 = str(game_catalog["sha256"]).upper()
-    if evidence.catalog_sha256 != catalog_sha256:
-        raise ImportDataError("报告与卡池目录使用的游戏服装版本不同，拒绝生成")
-    catalog_fashion_count = game_catalog.get("fashion_catalog_count")
-    if (
-        isinstance(catalog_fashion_count, int)
-        and evidence.catalog_fashion_count != catalog_fashion_count
-    ):
-        raise ImportDataError("报告与卡池目录的服装总数不同，拒绝生成")
-
     pools = catalog["pools"]
     draw_import = _draw_counts_for_catalog(draw_evidence, pools)
     known_keys = {pool["key"] for pool in pools}

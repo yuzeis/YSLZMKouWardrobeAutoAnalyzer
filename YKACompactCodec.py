@@ -1,4 +1,4 @@
-"""C1 compact wire codec with draw-count extensions 2 and 3."""
+"""C1 compact wire codec with legacy codecs 0..3 and rc4 codec 4."""
 
 from __future__ import annotations
 
@@ -14,13 +14,15 @@ from math import comb, factorial
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import YKAC1Codec4 as _codec4
+
 
 HEADER_DOMAIN = b"YSLZM-WIRE-H1"
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 MAX_WIRE_BYTES = 16 * 1024 * 1024
 MIN_WIDTH = 120
 MAX_WIDTH = 1200
-SUPPORTED_CODECS = frozenset({0, 1, 2, 3})
+SUPPORTED_CODECS = frozenset({0, 1, 2, 3, 4})
 BASE4096_START = 0x4E00
 BASE4096_END = 0x5DFF
 BASE45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
@@ -605,7 +607,7 @@ def _decode_catalog_id(data: bytes) -> str:
     return "".join(digits)
 
 
-def encode(
+def _encode_legacy(
     code: str | list[Any],
     catalog: dict[str, Any],
     *,
@@ -671,6 +673,21 @@ def encode(
     return prefix + checksum.to_bytes(4, "big") + payload
 
 
+def encode(
+    code: str | list[Any],
+    catalog: dict[str, Any],
+    *,
+    target_width: int | None = None,
+) -> bytes:
+    """Encode with the shortest canonical frozen C1 codec."""
+    legacy = _encode_legacy(code, catalog, target_width=target_width)
+    try:
+        codec4 = _codec4.encode(code, catalog, target_width=target_width)
+    except _codec4.CodecError as error:
+        raise CodecError(str(error)) from error
+    return codec4 if len(codec4) < len(legacy) else legacy
+
+
 def decode(wire: bytes | bytearray | memoryview, catalog: dict[str, Any]) -> str:
     """Decode a canonical H1 wire and return canonical JSON."""
     if not isinstance(wire, (bytes, bytearray, memoryview)):
@@ -684,6 +701,11 @@ def decode(wire: bytes | bytearray | memoryview, catalog: dict[str, Any]) -> str
     codec_id = raw[4]
     if codec_id not in SUPPORTED_CODECS:
         raise CodecError("未知 codec_id")
+    if codec_id == _codec4.CODEC_ID:
+        try:
+            return _codec4.decode(raw, catalog)
+        except _codec4.CodecError as error:
+            raise CodecError(str(error)) from error
     payload = raw[9:]
     expected_crc = int.from_bytes(raw[5:9], "big")
     actual_crc = zlib.crc32(HEADER_DOMAIN + raw[:5] + payload) & 0xFFFFFFFF
@@ -748,7 +770,7 @@ def decode(wire: bytes | bytearray | memoryview, catalog: dict[str, Any]) -> str
             for background, value in zip(view.background, background_values)
         )
     code = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-    if encode(code, catalog, target_width=width) != raw:
+    if _encode_legacy(code, catalog, target_width=width) != raw:
         raise CodecError("wire 不是规范编码")
     return code
 
@@ -994,6 +1016,8 @@ class ImportArtifacts:
     catalog_id: str
     codec_id: int
     target_width: int
+    dictionary_id: str | None = None
+    dictionary_version: int | None = None
 
     def qr_payload(self, kind: str) -> str:
         values = {
@@ -1051,10 +1075,36 @@ def build_import_artifacts(
     registry_path: Path | dict[str, Any],
     target_width: int,
     expected_pool_keys: Sequence[str] | None = None,
+    dictionary_path: Path | None = None,
+    trust_path: Path | None = None,
 ) -> ImportArtifacts:
     """Build and self-verify raw, J1, T1, and T2 representations."""
     try:
         catalog = load_catalog(catalog_path, registry_path)
+        dictionary_id: str | None = None
+        dictionary_version: int | None = None
+        if dictionary_path is not None or trust_path is not None:
+            if dictionary_path is None or trust_path is None:
+                raise ArtifactError("C1 字典与信任根必须同时提供")
+            from YKAC1Dictionary import load_dictionary
+
+            dictionary = load_dictionary(dictionary_path, trust_path)
+            catalog_id = str(catalog.get("catalog_id") or "")
+            try:
+                active_catalog = dictionary.catalogs[catalog_id]
+            except KeyError as error:
+                raise ArtifactError(
+                    "签名 C1 字典不包含当前紧凑目录"
+                ) from error
+            if (
+                active_catalog.get("catalog_id") != catalog.get("catalog_id")
+                or active_catalog.get("content_sha256")
+                != catalog.get("content_sha256")
+            ):
+                raise ArtifactError("签名 C1 字典与当前紧凑目录不匹配")
+            catalog = active_catalog
+            dictionary_id = dictionary.dictionary_id
+            dictionary_version = dictionary.dictionary_version
         _validate_expected_pool_keys(catalog, expected_pool_keys)
         compressed = encode_j1(raw_json)
         if decode_j1(compressed) != raw_json:
@@ -1084,7 +1134,22 @@ def build_import_artifacts(
         catalog_id=str(catalog["catalog_id"]),
         codec_id=wire_codec_id(wire),
         target_width=target_width,
+        dictionary_id=dictionary_id,
+        dictionary_version=dictionary_version,
     )
+
+
+def decode_with_dictionary(
+    wire: bytes | bytearray | memoryview,
+    dictionary: Any,
+) -> str:
+    """Decode a C1 wire with its exact immutable catalog snapshot."""
+    raw = _bytes(wire)
+    try:
+        catalog = dictionary.catalog_for_wire(raw)
+    except (AttributeError, KeyError, ValueError) as error:
+        raise CodecError(str(error)) from error
+    return decode(raw, catalog)
 
 
 b64_encode = encode_base64

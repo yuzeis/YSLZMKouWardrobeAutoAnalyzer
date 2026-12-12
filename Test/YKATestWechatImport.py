@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from YKABusiness import _analyze_photo_info, _analyze_photo_operate
+from YKACompatibilityMode import RELAXABLE_BLOCKERS, apply_compatibility_mode
 from YKAProtocol import GameMessage
 from YKAWechatImport import (
     ImportDataError,
@@ -197,13 +199,20 @@ def _report_object(draw_count: dict[str, object]) -> dict[str, object]:
                 "generated_at": "2026-07-20T00:00:00+08:00",
                 "data_coverage": {
                     "wardrobe_presence": {
+                        "snapshot_observed": True,
+                        "snapshot_messages": 1,
+                        "complete_snapshot_messages": 1,
                         "snapshot_complete": True,
                         "standard_wardrobe_complete": True,
                         "standard_fashion_count": 1,
+                        "diy_fashion_count": 0,
                         "fashions": [
                             {
                                 "kind": "standard",
                                 "fashion_index": 101,
+                                "entry_present": True,
+                                "source_command": 576,
+                                "observed_fields": [1, 5],
                                 "owned": True,
                                 "ui_owned": True,
                             }
@@ -226,7 +235,9 @@ def _generate(
 ):
     catalog = tmp_path / "catalog.json"
     _write_catalog(catalog, pools)
-    return generate_import_code_from_report(_report_object(draw_count), catalog)
+    return generate_import_code_from_report(
+        _report_object(draw_count), catalog, compatibility_mode=False
+    )
 
 
 def _generate_with_shot_src_unlocks(
@@ -247,7 +258,9 @@ def _generate_with_shot_src_unlocks(
         if photo_info is None
         else photo_info
     )
-    return generate_import_code_from_report(report, catalog)
+    return generate_import_code_from_report(
+        report, catalog, compatibility_mode=False
+    )
 
 
 def _complete_photo_snapshot(photo_ids: list[int]) -> dict[str, object]:
@@ -420,6 +433,7 @@ def test_in_memory_report_writes_nonzero_draw_count_without_report_file(
     result = generate_import_code_from_report(
         _report_object(_draw_evidence({"7": 23}, {"p1": 23})),
         catalog,
+        compatibility_mode=False,
     )
 
     assert _rows_by_key(result.code)["p1"][1] == 23
@@ -443,7 +457,9 @@ def test_complete_wardrobe_uses_frozen_catalog_when_local_catalog_is_unusable(
     report = _report_object(_draw_evidence({"7": 23}, {"p1": 23}))
     report["data_coverage"]["wardrobe_presence"]["catalog"] = report_catalog
 
-    result = generate_import_code_from_report(report, catalog)
+    result = generate_import_code_from_report(
+        report, catalog, compatibility_mode=False
+    )
 
     assert _rows_by_key(result.code)["p1"][1] == 23
     assert any("冻结小程序目录" in warning for warning in result.warnings)
@@ -460,7 +476,258 @@ def test_frozen_catalog_fallback_still_rejects_incomplete_wardrobe(
     wardrobe["snapshot_complete"] = False
 
     with pytest.raises(ImportDataError, match="衣柜快照不完整"):
+        generate_import_code_from_report(
+            report, catalog, compatibility_mode=False
+        )
+
+
+def _compatibility_report(
+    *,
+    fashions: list[dict[str, object]],
+    snapshot_observed: bool = False,
+    draw_count: dict[str, object] | None = None,
+) -> dict[str, object]:
+    report = _report_object(draw_count or _draw_evidence({}, {}))
+    wardrobe = report["data_coverage"]["wardrobe_presence"]
+    wardrobe["snapshot_observed"] = snapshot_observed
+    wardrobe["snapshot_messages"] = 1 if snapshot_observed or fashions else 0
+    wardrobe["complete_snapshot_messages"] = 1 if snapshot_observed else 0
+    wardrobe["snapshot_complete"] = False
+    wardrobe["standard_wardrobe_complete"] = False
+    structured_fashions = [
+        {
+            "entry_present": True,
+            "source_command": 576,
+            "observed_fields": [1, 5],
+            **fashion,
+        }
+        for fashion in fashions
+    ]
+    wardrobe["fashions"] = structured_fashions if snapshot_observed else []
+    wardrobe["compatibility_fashions"] = structured_fashions
+    wardrobe["standard_fashion_count"] = sum(
+        fashion.get("kind") == "standard" for fashion in wardrobe["fashions"]
+    )
+    wardrobe["diy_fashion_count"] = sum(
+        fashion.get("kind") == "diy_instance" for fashion in wardrobe["fashions"]
+    )
+    return report
+
+
+def _compatibility_pools(count: int = 329) -> list[dict[str, object]]:
+    return [
+        dict(_pool(f"p{i}", i + 1), main_fashion_ids=[101])
+        for i in range(count)
+    ]
+
+
+def test_compatibility_mode_accepts_partial_wardrobe_and_zero_fills_catalog(
+    tmp_path: Path,
+) -> None:
+    pools = _compatibility_pools()
+    report = _compatibility_report(
+        fashions=[
+            {
+                "kind": "standard",
+                "fashion_index": 101,
+                "owned": True,
+                "ui_owned": True,
+            }
+        ],
+        snapshot_observed=True,
+    )
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, pools)
+
+    with pytest.raises(ImportDataError, match="衣柜快照不完整"):
+        generate_import_code_from_report(
+            report, catalog, compatibility_mode=False
+        )
+
+    result = generate_import_code_from_report(report, catalog)
+    rows = json.loads(result.code)
+    assert len(rows) == 329
+    assert result.compatibility_mode_applied is True
+    assert rows[0][1] == 0
+    assert all(row[1] == 0 for row in rows[1:])
+
+
+def test_compatibility_mode_requires_real_wardrobe_evidence(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(fashions=[], snapshot_observed=False)
+    with pytest.raises(ImportDataError, match="未抓到可解析的衣柜数据"):
+        generate_import_code_from_report(report, catalog, compatibility_mode=True)
+
+
+def test_compatibility_mode_rejects_unparsed_fashion_index(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(fashions=[], snapshot_observed=False)
+    report["data_coverage"]["wardrobe_presence"]["compatibility_fashions"] = [
+        {"fashion_index": 101}
+    ]
+
+    with pytest.raises(ImportDataError, match="未抓到可解析的衣柜数据"):
         generate_import_code_from_report(report, catalog)
+
+
+def test_compatibility_mode_rejects_malformed_observed_snapshot(
+    tmp_path: Path,
+) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(fashions=[], snapshot_observed=True)
+    wardrobe = report["data_coverage"]["wardrobe_presence"]
+    wardrobe["fashions"] = [{"garbage": 1}]
+    wardrobe["standard_fashion_count"] = 1
+
+    with pytest.raises(ImportDataError, match="未抓到可解析的衣柜数据"):
+        generate_import_code_from_report(report, catalog)
+
+
+def test_compatibility_mode_accepts_verified_empty_snapshot(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(fashions=[], snapshot_observed=True)
+
+    result = generate_import_code_from_report(report, catalog)
+
+    assert result.compatibility_mode_applied is True
+    assert _rows_by_key(result.code)["p1"][1:3] == [0, 0]
+
+
+def test_compatibility_mode_uses_last_valid_duplicate_fashion_value(
+    tmp_path: Path,
+) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(
+        fashions=[
+            {"kind": "standard", "fashion_index": 101, "owned": True, "ui_owned": True},
+            {"kind": "standard", "fashion_index": 101, "owned": False, "ui_owned": False},
+        ]
+    )
+    result = generate_import_code_from_report(report, catalog, compatibility_mode=True)
+    assert result.owned_main_count == 0
+    assert _rows_by_key(result.code)["p1"][2] == 0
+
+
+@pytest.mark.parametrize("compatibility_mode", [False, True])
+@pytest.mark.parametrize(("metadata", "expected"), [
+    ({"protocol_decode": {"status": "decode_error"}}, "协议解码失败"),
+    ({"protocol_decode": {"compatibility_profile": {"ambiguous_observed_opcodes": [576]}}}, "协议命令映射存在歧义"),
+    ({"protocol_decode": {"compatibility_profile": {"resolution_mode": "profile_unvalidated"}}}, "协议命令映射未验证"),
+    ({"account_identity": {"status": "conflict"}}, "账号身份冲突"),
+    ({"verdict": {"blockers": ["unknown_reason"]}}, "unknown_reason"),
+])
+def test_both_export_modes_enforce_hard_blockers(
+    tmp_path: Path, metadata: dict[str, object], expected: str, compatibility_mode: bool,
+) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _report_object(_draw_evidence({"7": 3}, {"p1": 3}))
+    report.update(metadata)
+    report["compatibility_mode"] = {"applied": True}
+
+    with pytest.raises(ImportDataError, match=expected):
+        generate_import_code_from_report(report, catalog, compatibility_mode=compatibility_mode)
+
+
+def test_compatibility_projection_leaves_strict_evidence_and_hard_blockers_in_place() -> None:
+    report = _report_object(_draw_evidence({"7": 3}, {"p1": 3}))
+    report["analysis_status"] = "partial"
+    report["export_allowed"] = False
+    report["verdict"] = {"blockers": sorted(RELAXABLE_BLOCKERS) + ["account_identity_conflicted"]}
+    before = deepcopy(report)
+
+    projected = apply_compatibility_mode(report)
+
+    assert projected["verdict"]["blockers"] == ["account_identity_conflicted"]
+    assert projected["compatibility_mode"]["relaxed_blockers"] == sorted(RELAXABLE_BLOCKERS)
+    assert projected["compatibility_mode"]["applied"] is False
+    assert projected["export_allowed"] is False
+    assert report == before
+
+
+def test_compatibility_keeps_strict_export_for_complete_report(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_background_pool("bg", [111]), _pool("p1", 7)])
+    report = _report_object(_draw_evidence({"7": 3}, {"p1": 3}))
+    report["data_coverage"]["shot_src_unlocks"] = _analyze_command740(
+        _command740_payload(unpacked_field6=[111, 1, 0])
+    )
+    report["verdict"] = {"blockers": []}
+    strict = generate_import_code_from_report(report, catalog, compatibility_mode=False)
+    default = generate_import_code_from_report(report, catalog)
+
+    assert strict == default
+    assert default.compatibility_mode_applied is False
+    assert _rows_by_key(default.code)["bg"][1] == 1
+    assert _rows_by_key(default.code)["p1"][1] == 3
+
+
+def test_compatibility_catalog_mismatch_cannot_be_relaxed(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(fashions=[], snapshot_observed=True)
+    report["data_coverage"]["wardrobe_presence"]["catalog"]["sha256"] = "B" * 64
+
+    with pytest.raises(ImportDataError, match="游戏服装版本不同"):
+        generate_import_code_from_report(report, catalog)
+
+
+def test_stale_lottery_snapshot_is_diagnostic_in_strict_import(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    draw_count = _draw_evidence({"7": 3}, {"p1": 3})
+    draw_count["draws_after_snapshot"] = 1
+    report = _report_object(draw_count)
+
+    with pytest.raises(ImportDataError, match="过期抽数"):
+        generate_import_code_from_report(report, catalog, compatibility_mode=False)
+    result = generate_import_code_from_report(report, catalog)
+    assert result.compatibility_mode_applied is True
+    assert _rows_by_key(result.code)["p1"][1] == 3
+
+
+def test_compatibility_mode_prefers_pool_id_over_pool_key(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_pool("p1", 7)])
+    report = _compatibility_report(
+        fashions=[{"kind": "standard", "fashion_index": 101, "owned": True, "ui_owned": True}],
+        draw_count=_draw_evidence({"7": 5}, {"p1": 9}),
+    )
+    result = generate_import_code_from_report(report, catalog, compatibility_mode=True)
+    assert _rows_by_key(result.code)["p1"][1] == 5
+
+
+def test_compatibility_mode_uses_last_complete_740_record(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    _write_catalog(catalog, [_background_pool("bg", [111])])
+    report = _compatibility_report(
+        fashions=[{"kind": "standard", "fashion_index": 101, "owned": True, "ui_owned": True}]
+    )
+    report["data_coverage"]["shot_src_unlocks"] = {
+        "records": [
+            {"complete": True, "source_command": 740, "op_type": 1, "errcode": 0,
+             "triples": [{"tmp_id": 111, "count": 1, "unlock_time": 1}]},
+            {"complete": True, "source_command": 740, "op_type": 1, "errcode": 0,
+             "triples": [{"tmp_id": 111, "count": 0, "unlock_time": 2}]},
+        ]
+    }
+    result = generate_import_code_from_report(report, catalog, compatibility_mode=True)
+    assert _rows_by_key(result.code)["bg"][1] == 0
+
+
+def test_compatibility_mode_still_rejects_damaged_catalog(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text("{not-json", encoding="utf-8")
+    report = _compatibility_report(
+        fashions=[{"kind": "standard", "fashion_index": 101, "owned": True, "ui_owned": True}]
+    )
+    with pytest.raises((ImportDataError, ValueError, OSError)):
+        generate_import_code_from_report(report, catalog, compatibility_mode=True)
 
 
 def test_loaded_but_malformed_report_catalog_does_not_use_fallback(
@@ -474,7 +741,9 @@ def test_loaded_but_malformed_report_catalog_does_not_use_fallback(
     }
 
     with pytest.raises(ImportDataError, match="静态服装目录版本无效"):
-        generate_import_code_from_report(report, catalog)
+        generate_import_code_from_report(
+            report, catalog, compatibility_mode=False
+        )
 
 
 def test_ambiguous_report_catalog_does_not_use_fallback(tmp_path: Path) -> None:
@@ -486,7 +755,9 @@ def test_ambiguous_report_catalog_does_not_use_fallback(tmp_path: Path) -> None:
     }
 
     with pytest.raises(ImportDataError, match="没有可核验的静态服装目录"):
-        generate_import_code_from_report(report, catalog)
+        generate_import_code_from_report(
+            report, catalog, compatibility_mode=False
+        )
 
 
 def test_shared_lottery_pool_id_writes_same_value_to_both_aliases(
@@ -788,6 +1059,7 @@ def test_malformed_command740_cannot_fall_back_to_external_ownership(
             report,
             catalog,
             background_ownership={"bg": True},
+            compatibility_mode=False,
         )
 
 

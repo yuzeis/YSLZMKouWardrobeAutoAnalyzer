@@ -133,7 +133,7 @@ def load_compatibility_profile(
         or not catalog_bundle_id.isdigit()
     ):
         raise ValueError("compatibility profile catalog bundle is invalid")
-    if not isinstance(compact_catalog, dict) or compact_catalog.get("catalog_id") != catalog_bundle_id:
+    if not isinstance(compact_catalog, dict) or str(compact_catalog.get("catalog_id")).zfill(8) != catalog_bundle_id:
         raise ValueError("compatibility profile catalog bundle does not match loaded catalog")
     service_ports = _integer_set(active.get("service_ports"), "service_ports", maximum=65535)
     client_authentication_type_ids = _integer_set(

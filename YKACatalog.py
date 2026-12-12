@@ -16,13 +16,10 @@ from typing import Any, Iterator
 PACKAGE_MAGIC = bytes.fromhex("ef23ca4d")
 PACKAGE_HEADER_BYTES = 300
 SEA_PACKAGE_HEADER_BYTES = 16
-# Current 2026-07-21 package layout prepends a small v1 table before the
-# Fashion and FashionSuite BCFG streams.
-PACKAGE_LEADING_STREAMS = 1
 FASHION_SCHEMA_INDEX = 3637
 FASHION_SUITE_SCHEMA_INDEX = 990
-EXPECTED_FASHION_TABLE = (9, 9530)
-EXPECTED_FASHION_SUITE_TABLE = (2, 943)
+FASHION_VERSION = 9
+FASHION_SUITE_VERSION = 2
 SEA_EXPECTED_FASHION_TABLE = (9, 9701)
 SEA_EXPECTED_FASHION_SUITE_TABLE = (2, 969)
 
@@ -192,8 +189,7 @@ def _rows(
 
 
 def _parse_fashion(fashion_index: int, row: bytes) -> dict[str, Any]:
-    # The exact table version/count gate above pins this stable prefix through
-    # color_plates. Later fields are intentionally outside the report schema.
+    # Only the validated v9 layout is consumed up to color_plates.
     offset = 0
     numbers: list[int] = []
     try:
@@ -291,11 +287,10 @@ def _parse_suite(suite_id: int, row: bytes) -> dict[str, Any]:
 
 
 def _inflate_current_catalog_tables(raw: bytes) -> tuple[bytes, bytes, int]:
-    """Read the fixed table order used by the currently installed game build."""
-    offset = PACKAGE_HEADER_BYTES
-    for _ in range(PACKAGE_LEADING_STREAMS):
-        _, offset = _inflate_at(raw, offset)
-    fashion_blob, offset = _inflate_at(raw, offset)
+    """CN ships Fashion first or immediately after one auxiliary table."""
+    fashion_blob, offset = _inflate_at(raw, PACKAGE_HEADER_BYTES)
+    if b"FASHION_ESSENCE" not in _table_identity(fashion_blob)[2][:128]:
+        fashion_blob, offset = _inflate_at(raw, offset)
     suite_blob, package_end = _inflate_at(raw, offset)
     return fashion_blob, suite_blob, package_end
 
@@ -393,8 +388,6 @@ def load_fashion_catalog(path: Path) -> FashionCatalog:
         raise CatalogDecodeError("data.png declared length does not match file size")
 
     layout = "cn-current"
-    expected_fashion = EXPECTED_FASHION_TABLE
-    expected_suite = EXPECTED_FASHION_SUITE_TABLE
     try:
         fashion_blob, suite_blob, suite_end = _inflate_current_catalog_tables(raw)
     except CatalogDecodeError as legacy_error:
@@ -407,6 +400,12 @@ def load_fashion_catalog(path: Path) -> FashionCatalog:
         layout = "sea-en-discovered"
         expected_fashion = SEA_EXPECTED_FASHION_TABLE
         expected_suite = SEA_EXPECTED_FASHION_SUITE_TABLE
+    else:
+        # Counts vary with content. A row layout change still requires a parser update.
+        expected_fashion = (FASHION_VERSION, _table_identity(fashion_blob)[1])
+        expected_suite = (FASHION_SUITE_VERSION, _table_identity(suite_blob)[1])
+        if not expected_fashion[1] or not expected_suite[1]:
+            raise CatalogDecodeError("empty Fashion or FashionSuite table")
     fashion_data, fashion_index = _parse_table(
         fashion_blob,
         index_offset=FASHION_SCHEMA_INDEX,
@@ -482,6 +481,8 @@ def load_fashion_catalog(path: Path) -> FashionCatalog:
         metadata={
             "path": str(path.resolve()),
             "sha256": hashlib.sha256(raw).hexdigest().upper(),
+            "fashion_table_sha256": hashlib.sha256(fashion_blob).hexdigest().upper(),
+            "suite_table_sha256": hashlib.sha256(suite_blob).hexdigest().upper(),
             "package_bytes": len(raw),
             "package_layout": layout,
             "fashion_table_version": expected_fashion[0],
@@ -498,12 +499,12 @@ def load_fashion_catalog(path: Path) -> FashionCatalog:
 
 # Compact-catalog build chain
 ROOT = Path(__file__).resolve().parent
-DATA_ROOT = ROOT / "DatAnDict"
+DATA_ROOT = ROOT / "DatAnDict" / "legacy"
 SOURCE = DATA_ROOT / "YKAPoolCatalog.json"
 OUT = DATA_ROOT / "YKACompactCatalog.json"
 REGISTRY = DATA_ROOT / "YKACompactRegistry.json"
 SCALE = 1_000_000
-CATALOG_ID = "00000102"
+CATALOG_ID = "00000103"
 DEFAULT_WIDTH = 261
 
 

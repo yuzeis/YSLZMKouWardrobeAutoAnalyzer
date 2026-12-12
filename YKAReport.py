@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import stat
 import threading
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from YKABusiness import (
     GP_ACTIVE_FASHION,
@@ -29,6 +33,7 @@ from YKACompatibility import (
     load_compatibility_profile,
 )
 from YKAConfigManager import ConfigSnapshot, load_config_snapshot_or_none
+from YKACompatibilityMode import has_wardrobe_evidence, report_blockers
 from YKAOpcodeResolver import (
     enforce_capture_mapping_consistency,
     resolve_messages_with_diagnostics,
@@ -63,9 +68,70 @@ WARDROBE_GAME_MESSAGE_IDS = {
 }
 
 REPORT_FILENAME = "report.json"
+_ACCOUNT_IDENTITY = re.compile(rb"[1-9][0-9]{5,14}\$[A-Za-z0-9_-]{1,32}@[1-9][0-9]{0,9}")
 WECHAT_EXPORT_FILENAME = "wechat-export.json"
 CAPTURE_CLEANUP_FILENAME = "capture-cleanup.json"
 _REPORT_BUILD_LOCK = threading.Lock()
+_LIVE_CAPTURE_STATES = frozenset({"waiting_for_game", "capturing"})
+_FINAL_REPORT_BLOCKED_STATES = frozenset(
+    {
+        "starting_capture",
+        "waiting_for_game",
+        "capturing",
+        "draining_capture",
+        "analyzing",
+        "stop_pending",
+    }
+)
+
+
+class LiveReportSuperseded(RuntimeError):
+    """The capture changed while a live report was being decoded."""
+
+
+@contextmanager
+def _session_report_lock(session_dir: Path):
+    """Serialize live/final report publication across GUI processes."""
+    lock_path = session_dir / ".report.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = lock_path.open("a+b")
+    locked = False
+    try:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"\0")
+            stream.flush()
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 60.0
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("等待会话报告发布锁超时") from error
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        stream.close()
 
 
 def _read_events(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -126,6 +192,107 @@ def _partial_gamedata_command(
     return int.from_bytes(partial.payload[payload_offset:command_end], "little")
 
 
+def _account_identity(client_streams, authentication_types: frozenset[int]) -> dict[str, Any]:
+    observations = []
+    for stream in client_streams:
+        for frame in stream.frames:
+            if frame.type_id not in authentication_types:
+                continue
+            try:
+                size, start = read_compact_uint(frame.payload, 0)
+            except (EOFError, ProtocolDecodeError):
+                continue
+            identity = frame.payload[start:start + size]
+            if len(identity) == size and _ACCOUNT_IDENTITY.fullmatch(identity):
+                observations.append(identity)
+    identities = set(observations)
+    status = ("conflict" if len(identities) > 1 else
+              "observed_present" if identities else "observed_absent")
+    return {
+        "status": status,
+        "observation_count": len(observations),
+        "unique_identity_count": len(identities),
+    }
+
+
+def _set_export_verdict(report: dict[str, Any]) -> None:
+    protocol = report["protocol_decode"]
+    identity = protocol.get("account_identity", {"status": "observed_absent"})
+    report["account_identity"] = identity
+    blockers = report_blockers(report)
+    if not has_wardrobe_evidence(report):
+        blockers.append("wardrobe_evidence_unavailable")
+    coverage = report["data_coverage"]
+    limitations = []
+    if identity.get("status") != "observed_present" and "account_identity_conflicted" not in blockers:
+        limitations.append("account_identity_unobserved")
+    if not coverage.get("photo_info", {}).get("completeness"):
+        limitations.append("photo_snapshot_incomplete")
+    if protocol.get("recoverable_trailing_truncation_streams"):
+        limitations.append("capture_ended_mid_mppc_tail_after_complete_frames")
+    status = {
+        "decode_error": "unreadable",
+        "unobserved": "not_triggered",
+    }.get(protocol.get("status"), "partial" if blockers else "readable")
+    report["analysis_status"] = status
+    report["export_allowed"] = not blockers
+    report["verdict"] = {
+        "status": status,
+        "blockers": blockers,
+        "limitations": limitations,
+        "data_quality": "REPORT_ONLY" if blockers else "DEGRADED_SAFE" if limitations else "COMPLETE",
+        "export_policy": "REPORT_ONLY" if blockers else "SAFE_DEGRADED" if limitations else "FULL",
+    }
+
+
+def _select_wardrobe_flow(streams, client_streams, messages, client_messages) -> int | None:
+    validated = {"profile", "content_fallback"}
+    server_by_flow = defaultdict(list)
+    client_by_flow = defaultdict(list)
+    for message in messages:
+        server_by_flow[message.stream_id].append(message)
+    for message in client_messages:
+        client_by_flow[message.stream_id].append(message)
+    clients = {stream.reassembly.stream_id: stream for stream in client_streams}
+    scores = []
+    for server in streams:
+        stream_id = server.reassembly.stream_id
+        frames = server_by_flow[stream_id]
+        wardrobe = [message for message in frames if message.command_id == GP_FASHION_INFO
+                    and message.resolution_mode in validated]
+        if not wardrobe:
+            continue
+        terminal = any(protobuf_varints(parse_protobuf(message.payload), 32) == (0,)
+                       for message in wardrobe)
+        ack = any(message.command_id == GP_FASHION_INFO_ACK and message.resolution_mode in validated
+                  and protobuf_varints(parse_protobuf(message.payload), 2) == (0,)
+                  for message in client_by_flow[stream_id])
+        last_draw = next((message for message in reversed(frames)
+                          if message.command_id == GP_LUCKYDRAW_OPERATE_RE and message.resolution_mode
+                          not in {"profile_ignored_error", "profile_recovered"}), None)
+        last_shot = next((message for message in reversed(frames)
+                          if message.command_id == GP_PHOTO_OPERATE_RE and message.resolution_mode
+                          not in {"profile_ignored_error", "profile_recovered", "profile_operation"}), None)
+        draw = last_draw is not None and last_draw.resolution_mode in validated
+        shot = last_shot is not None and last_shot.resolution_mode in validated
+        failed = bool(server.decode_error and not server.recoverable_trailing_truncation)
+        partial = bool(server.partial_frame and not server.recoverable_trailing_truncation)
+        client = clients.get(stream_id)
+        if client is not None:
+            failed |= bool(client.decode_error)
+            partial |= bool(client.partial_frame)
+        quality = (1_000_000 * (terminal and ack and draw and shot and not failed and not partial)
+                   + 100_000 * terminal + 50_000 * ack + 25_000 * (draw + shot)
+                   + 10_000 * (not failed) + 10_000 * (not partial))
+        for command in (GP_PHOTO_INFO, GP_DIY_FASHION_DATA):
+            if any(message.command_id == command for message in frames):
+                quality += 1_000
+        last_payload = max((span.capture_order for stream in (server, client) if stream is not None
+                            for span in stream.reassembly.segment_spans), default=0)
+        scores.append((quality, last_payload, stream_id))
+    return max(scores)[2] if scores else None
+
+
 def _decode_game_traffic(
     pcap_files: list[Path],
     config_snapshot: ConfigSnapshot | None = None,
@@ -143,7 +310,7 @@ def _decode_game_traffic(
     client_streams_summary: list[dict[str, Any]] = []
     client_messages_all = []
     wardrobe_ack_cursors: dict[tuple[str, int], list[int]] = defaultdict(list)
-    ambiguous_observed_opcodes: set[int] = set()
+    ambiguities_by_flow: dict[int, set[int]] = defaultdict(set)
 
     source_pcaps = list(pcap_files)
     source_paths = [str(path) for path in source_pcaps]
@@ -186,7 +353,7 @@ def _decode_game_traffic(
             resolution = resolve_messages_with_diagnostics(
                 stream, profile, capture_id=capture_id
             )
-            ambiguous_observed_opcodes.update(
+            ambiguities_by_flow[stream.reassembly.stream_id].update(
                 resolution.ambiguous_observed_opcodes
             )
             stream_messages = list(resolution.messages)
@@ -226,14 +393,20 @@ def _decode_game_traffic(
                 "nested_candidate_game_messages": 0,
                 "direct_game_messages": len(stream_direct_messages),
                 "decode_error": stream.decode_error,
+                "recoverable_trailing_truncation": (
+                    stream.recoverable_trailing_truncation
+                ),
             }
             streams_summary.append(summary)
-            if stream.decode_error:
+            if stream.decode_error and not stream.recoverable_trailing_truncation:
                 errors.append(
                     f"{pcap_label} stream {stream.reassembly.stream_id}: "
                     f"{stream.decode_error}"
                 )
-            if stream.partial_frame is not None:
+            if (
+                stream.partial_frame is not None
+                and not stream.recoverable_trailing_truncation
+            ):
                 partial = stream.partial_frame
                 inferred_command = (
                     _partial_gamedata_command(partial)
@@ -270,7 +443,7 @@ def _decode_game_traffic(
         client_resolution = resolve_messages_with_diagnostics(
             stream, profile, capture_id=capture_id
         )
-        ambiguous_observed_opcodes.update(
+        ambiguities_by_flow[stream.reassembly.stream_id].update(
             client_resolution.ambiguous_observed_opcodes
         )
         client_messages = list(client_resolution.messages)
@@ -300,16 +473,19 @@ def _decode_game_traffic(
                 f"{stream.reassembly.stream_id}: {stream.decode_error}"
             )
 
-    server_consistency = enforce_capture_mapping_consistency(messages)
-    client_consistency = enforce_capture_mapping_consistency(client_messages_all)
-    ambiguous_observed_opcodes.update(
-        server_consistency.ambiguous_observed_opcodes
-    )
-    ambiguous_observed_opcodes.update(
-        client_consistency.ambiguous_observed_opcodes
-    )
-    messages = list(server_consistency.messages)
-    client_messages_all = list(client_consistency.messages)
+    selected_flow = _select_wardrobe_flow(streams, client_streams, messages, client_messages_all)
+    if selected_flow is not None:
+        messages = [message for message in messages if message.stream_id == selected_flow]
+        client_messages_all = [message for message in client_messages_all if message.stream_id == selected_flow]
+        partial_frames = [frame for frame in partial_frames if frame["tcp_stream"] == selected_flow]
+        partial_targets = [target for target in partial_targets if target[1] == selected_flow]
+        ambiguous_observed_opcodes = set(ambiguities_by_flow[selected_flow])
+    else:
+        ambiguous_observed_opcodes = set().union(*ambiguities_by_flow.values())
+    consistency = enforce_capture_mapping_consistency([*messages, *client_messages_all])
+    ambiguous_observed_opcodes.update(consistency.ambiguous_observed_opcodes)
+    messages = [message for message in messages if message.observed_opcode not in ambiguous_observed_opcodes]
+    client_messages_all = [message for message in client_messages_all if message.observed_opcode not in ambiguous_observed_opcodes]
     candidate_message_counts = Counter(
         message.command_id for message in messages
         if message.source == "gamedata_candidate"
@@ -321,7 +497,7 @@ def _decode_game_traffic(
         message.command_id for message in client_messages_all
     )
     for message in client_messages_all:
-        if message.command_id != GP_FASHION_INFO_ACK:
+        if message.command_id != GP_FASHION_INFO_ACK or message.resolution_mode not in {"profile", "content_fallback"}:
             continue
         parsed_ack = parse_protobuf(message.payload)
         cursors = protobuf_varints(parsed_ack, 2)
@@ -342,9 +518,11 @@ def _decode_game_traffic(
         photo_catalog=_load_photo_catalog(config_snapshot),
     )
     if compatibility_profile is not None:
-        all_messages = list(messages)
+        all_messages = [*messages, *client_messages_all]
         compatibility_profile["resolution_mode"] = (
-            "generic_content_fallback"
+            "profile_unvalidated"
+            if any(message.resolution_mode == "profile_unvalidated" for message in all_messages)
+            else "generic_content_fallback"
             if generic_fallback
             else (
                 "content_fallback"
@@ -449,19 +627,30 @@ def _decode_game_traffic(
         data_coverage["shot_src_unlocks"]["snapshot_complete"] = False
         data_coverage["shot_src_unlocks"]["partial_direct_frame"] = True
 
-    if ambiguous_observed_opcodes:
+    selected_streams = [stream for stream in (*streams, *client_streams)
+                        if selected_flow is None or stream.reassembly.stream_id == selected_flow]
+    unrecoverable = any(stream.decode_error and not getattr(stream, "recoverable_trailing_truncation", False)
+                        for stream in selected_streams)
+    transport_partial = any(
+        (stream.partial_frame is not None and not getattr(stream, "recoverable_trailing_truncation", False))
+        or stream.reassembly.gap_bytes or stream.reassembly.conflict_bytes
+        for stream in selected_streams
+    )
+    if ambiguous_observed_opcodes or unrecoverable:
         decode_status = "decode_error"
     elif errors and not streams_summary:
         decode_status = "decode_error"
     elif not streams_summary:
         decode_status = "unobserved"
-    elif errors or partial_frames:
+    elif transport_partial:
         decode_status = "partial"
     else:
         decode_status = "decoded"
     protocol_decode = {
         "status": decode_status,
         "compatibility_profile": compatibility_profile,
+        "selected_wardrobe_tcp_stream": selected_flow,
+        "account_identity": _account_identity(client_streams, profile.client_authentication_type_ids),
         "streams": streams_summary,
         "outer_frame_counts": {
             str(type_id): count
@@ -490,6 +679,11 @@ def _decode_game_traffic(
             )
         },
         "partial_frames": partial_frames,
+        "recoverable_trailing_truncation_streams": [
+            stream["tcp_stream"]
+            for stream in streams_summary
+            if stream.get("recoverable_trailing_truncation") is True
+        ],
         "semantics": (
             "A partial capture or an unobserved business message is never "
             "interpreted as an absent pool, draw, or wardrobe item. Type-34 "
@@ -598,10 +792,31 @@ def _locate_catalog_paths(processes: list[dict[str, Any]]) -> list[Path]:
     return existing
 
 
+def _bind_catalog_metadata(metadata: dict[str, Any], game_catalog: dict[str, Any] | None) -> dict[str, Any]:
+    """Use the observed digest in the scope signed by the selected catalog."""
+    result = dict(metadata, package_sha256=metadata["sha256"], sha256_scope="package")
+    if not game_catalog or metadata["package_layout"] == "sea-en-discovered":
+        return result
+    expected = str(game_catalog.get("sha256") or "").upper()
+    if metadata["fashion_table_sha256"] == expected:
+        result.update(sha256=metadata["fashion_table_sha256"], sha256_scope="fashion_table")
+    # An observed mismatch cannot use the no-catalog fallback in the importer.
+    fields = ("sha256", "fashion_table_version", "fashion_catalog_count", "suite_table_version",
+              "suite_catalog_count", "suite_item_count", "suite_relation_count",
+              "unmatched_suite_item_count")
+    mismatches = [key for key in fields if key in game_catalog and
+                  result[key] != (expected if key == "sha256" else game_catalog[key])]
+    if mismatches:
+        result.update(status="incompatible", mismatched_fields=mismatches)
+    return result
+
+
 def _enrich_wardrobe_catalog(
     wardrobe: dict[str, Any],
     processes: list[dict[str, Any]],
     errors: list[str],
+    *,
+    game_catalog: dict[str, Any] | None = None,
 ) -> None:
     catalog_paths = _locate_catalog_paths(processes)
     if not catalog_paths:
@@ -727,9 +942,12 @@ def _enrich_wardrobe_catalog(
         quality = fashion.get("quality")
         quality_counts[str(quality) if quality is not None else "unknown"] += 1
 
+    binding = _bind_catalog_metadata(catalog.metadata, game_catalog)
+    if binding.get("status") == "incompatible":
+        errors.append("fashion catalog: signed metadata mismatch: " + ", ".join(binding["mismatched_fields"]))
     wardrobe["catalog"] = {
         "status": "loaded",
-        **catalog.metadata,
+        **binding,
         "candidate_count": len(catalog_paths),
         "selection_reason": selection_reason,
         "candidates": [
@@ -771,6 +989,160 @@ def _persist_report(
     }
     atomic_write_json(report_path, document)
     return document
+
+
+def _capture_snapshot(
+    session_dir: Path,
+) -> tuple[list[Path], tuple[tuple[str, int, int, int, int], ...]]:
+    try:
+        candidates = sorted((session_dir / "pcap").glob("*.pcapng"))
+        pcap_files: list[Path] = []
+        revision_parts: list[tuple[str, int, int, int, int]] = []
+        for path in candidates:
+            metadata = path.stat()
+            if metadata.st_size <= 0:
+                continue
+            pcap_files.append(path)
+            revision_parts.append(
+                (
+                    path.name,
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                    metadata.st_dev,
+                    metadata.st_ino,
+                )
+            )
+    except OSError as error:
+        raise LiveReportSuperseded("抓包文件快照暂时不可用") from error
+    return pcap_files, tuple(revision_parts)
+
+
+def _capture_revision_covers(
+    current: tuple[tuple[str, int, int, int, int], ...],
+    baseline: tuple[tuple[str, int, int, int, int], ...],
+) -> bool:
+    current_by_name = {
+        name: (size, modified_ns, device, file_id)
+        for name, size, modified_ns, device, file_id in current
+    }
+    for (
+        name,
+        baseline_size,
+        baseline_modified_ns,
+        baseline_device,
+        baseline_file_id,
+    ) in baseline:
+        candidate = current_by_name.get(name)
+        if candidate is None:
+            return False
+        (
+            current_size,
+            current_modified_ns,
+            current_device,
+            current_file_id,
+        ) = candidate
+        if (
+            current_device != baseline_device
+            or current_file_id != baseline_file_id
+        ):
+            return False
+        if current_size < baseline_size:
+            return False
+        if (
+            current_size == baseline_size
+            and current_modified_ns != baseline_modified_ns
+        ):
+            return False
+    return True
+
+
+def _final_analysis_status(
+    session_dir: Path,
+    status: dict[str, Any],
+) -> dict[str, Any]:
+    report_path = session_dir / REPORT_FILENAME
+    return {
+        **status,
+        "state": str(status.get("state") or "stopped"),
+        "updated_at": now_iso(),
+        "session_dir": str(session_dir),
+        "analysis_pending": False,
+        "report_path": str(report_path),
+        "report_persisted": True,
+    }
+
+
+def _finalizable_status(session_dir: Path) -> dict[str, Any]:
+    status_path = session_dir / "status.json"
+    status = read_json(status_path)
+    session_metadata = read_json(session_dir / "session.json", {})
+    managed_session = bool(
+        isinstance(session_metadata, dict)
+        and any(
+            key in session_metadata
+            for key in ("collector_pid", "capture_backend", "started_at")
+        )
+    )
+    if not isinstance(status, dict):
+        if status_path.exists() or managed_session:
+            raise RuntimeError("采集器状态无法确认，拒绝生成最终报告")
+        return {}
+    state = str(status.get("state") or "")
+    if state in _FINAL_REPORT_BLOCKED_STATES:
+        raise RuntimeError(f"采集器尚未停止，拒绝生成最终报告：{state}")
+    if state not in {"stopped", "failed"}:
+        raise RuntimeError(
+            f"采集器尚未停止或状态无法确认，拒绝生成最终报告："
+            f"{state or 'unknown'}"
+        )
+    return status
+
+
+def _same_session(value: Any, session_dir: Path) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return Path(value).resolve() == session_dir
+    except (OSError, RuntimeError):
+        return False
+
+
+def _persist_final_analysis_status(
+    session_dir: Path,
+    final_status: dict[str, Any],
+) -> None:
+    report_path = session_dir / REPORT_FILENAME
+    persisted = read_json(report_path, {})
+    persistence = (
+        persisted.get("persistence", {})
+        if isinstance(persisted, dict)
+        else {}
+    )
+    if (
+        not isinstance(persistence, dict)
+        or persistence.get("state") != "final"
+        or not report_path.is_file()
+    ):
+        raise RuntimeError("最终报告尚未成功落盘，拒绝清除分析等待状态")
+
+    atomic_write_json(session_dir / "status.json", final_status)
+    active_path = RUNTIME_DIR / "active.json"
+    active = read_json(active_path, {})
+    if (
+        isinstance(active, dict)
+        and _same_session(active.get("session_dir"), session_dir)
+    ):
+        atomic_write_json(
+            active_path,
+            {
+                **active,
+                "state": final_status["state"],
+                "updated_at": final_status["updated_at"],
+                "analysis_pending": False,
+                "report_path": final_status["report_path"],
+                "report_persisted": True,
+            },
+        )
 
 
 def _validated_session_dir(
@@ -897,6 +1269,7 @@ def build_session_report(
     session_dir = session_dir.resolve()
     resolved_snapshot = config_snapshot or load_config_snapshot_or_none()
     with _REPORT_BUILD_LOCK:
+        _finalizable_status(session_dir)
         events, event_parse_errors = _read_events(session_dir / "events.jsonl")
         pcap_files = sorted((session_dir / "pcap").glob("*.pcapng"))
         processes = [
@@ -917,7 +1290,6 @@ def build_session_report(
             "schema_version": 3,
             "generated_at": now_iso(),
             "session": read_json(session_dir / "session.json", {}),
-            "status": read_json(session_dir / "status.json", {}),
             "target_processes": processes,
             "network_flows": flows,
             "open_files": open_files,
@@ -929,26 +1301,85 @@ def build_session_report(
             "data_coverage": data_coverage,
         }
         _enrich_wardrobe_catalog(
-            data_coverage["wardrobe_presence"], processes, capture_errors
+            data_coverage["wardrobe_presence"], processes, capture_errors,
+            game_catalog=resolved_snapshot.pool_catalog["game_catalog"] if resolved_snapshot else None,
         )
-        return _persist_report(session_dir, report, "final")
+        _set_export_verdict(report)
+        with _session_report_lock(session_dir):
+            status = _finalizable_status(session_dir)
+            final_status = _final_analysis_status(session_dir, status)
+            report["status"] = final_status
+            persisted = _persist_report(session_dir, report, "final")
+            _persist_final_analysis_status(session_dir, final_status)
+            return persisted
+
+
+def build_offline_report(path: Path, config_snapshot: ConfigSnapshot) -> dict[str, Any]:
+    """Analyze a single saved capture and persist an independent final report."""
+    path = Path(path).resolve(strict=True)
+    if path.suffix.lower() not in (".pcap", ".pcapng") or not path.is_file():
+        raise ValueError("请选择单个 .pcap 或 .pcapng 抓包文件")
+    if config_snapshot is None:
+        raise ValueError("离线分析需要本次使用的签名配置")
+    capture_files = [path]
+    from scapy.error import Scapy_Exception
+
+    try:
+        protocols, errors = _protocol_counts(capture_files, config_snapshot)
+        protocol_decode, coverage, decode_errors = _decode_game_traffic(capture_files, config_snapshot)
+    except Scapy_Exception as error:
+        raise ValueError(f"无法读取抓包文件 {path.name}：{error}") from error
+    errors.extend(decode_errors)
+    coverage["wardrobe_presence"]["catalog"] = {
+        **config_snapshot.pool_catalog["game_catalog"],
+        "status": "loaded",
+        "source": "signed_configuration",
+        "installed_catalog_observed": False,
+    }
+    session_dir = SESSIONS_DIR.resolve() / f"offline-{uuid4().hex}"
+    report = {
+        "schema_version": 3,
+        "generated_at": now_iso(),
+        "analysis_source": "offline_capture",
+        "session_dir": str(session_dir),
+        "capture_files": _capture_file_entries(capture_files, errors),
+        "protocol_counts": dict(protocols.most_common()),
+        "protocol_decode": protocol_decode,
+        "data_coverage": coverage,
+        "capture_parse_errors": errors,
+    }
+    _set_export_verdict(report)
+    return _persist_report(session_dir, report, "final")
 
 
 def build_live_coverage(
     session_dir: Path,
     *,
     config_snapshot: ConfigSnapshot | None = None,
+    expected_revision: tuple[tuple[str, int, int, int, int], ...] | None = None,
 ) -> dict[str, Any]:
     """Decode the current capture and atomically persist the live report."""
     session_dir = session_dir.resolve()
     resolved_snapshot = config_snapshot or load_config_snapshot_or_none()
     with _REPORT_BUILD_LOCK:
-        existing = read_json(session_dir / REPORT_FILENAME, {})
-        if isinstance(existing, dict):
-            persistence = existing.get("persistence", {})
-            if isinstance(persistence, dict) and persistence.get("state") == "final":
-                return existing
-        pcap_files = sorted((session_dir / "pcap").glob("*.pcapng"))
+        with _session_report_lock(session_dir):
+            existing = read_json(session_dir / REPORT_FILENAME, {})
+            if isinstance(existing, dict):
+                persistence = existing.get("persistence", {})
+                if (
+                    isinstance(persistence, dict)
+                    and persistence.get("state") == "final"
+                ):
+                    return existing
+        status = read_json(session_dir / "status.json", {})
+        state = str(status.get("state") or "") if isinstance(status, dict) else ""
+        if state not in _LIVE_CAPTURE_STATES:
+            raise LiveReportSuperseded(f"采集状态已变更：{state or 'unknown'}")
+        pcap_files, revision = _capture_snapshot(session_dir)
+        if expected_revision is not None and not _capture_revision_covers(
+            revision, expected_revision
+        ):
+            raise LiveReportSuperseded("抓包文件已被替换或回退")
         protocol_decode, data_coverage, decode_errors = _decode_game_traffic(
             pcap_files,
             resolved_snapshot,
@@ -961,7 +1392,31 @@ def build_live_coverage(
             "data_coverage": data_coverage,
             "capture_parse_errors": decode_errors,
         }
-        return _persist_report(session_dir, report, "live")
+        _set_export_verdict(report)
+        with _session_report_lock(session_dir):
+            latest_status = read_json(session_dir / "status.json", {})
+            latest_state = (
+                str(latest_status.get("state") or "")
+                if isinstance(latest_status, dict)
+                else ""
+            )
+            _latest_files, latest_revision = _capture_snapshot(session_dir)
+            latest_report = read_json(session_dir / REPORT_FILENAME, {})
+            latest_persistence = (
+                latest_report.get("persistence", {})
+                if isinstance(latest_report, dict)
+                else {}
+            )
+            if (
+                latest_state not in _LIVE_CAPTURE_STATES
+                or not _capture_revision_covers(latest_revision, revision)
+                or (
+                    isinstance(latest_persistence, dict)
+                    and latest_persistence.get("state") == "final"
+                )
+            ):
+                raise LiveReportSuperseded("实时报告已被更新的采集状态取代")
+            return _persist_report(session_dir, report, "live")
 
 
 def analyze_session(

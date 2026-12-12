@@ -12,6 +12,7 @@ The output contains only:
 src/pc/
 src/android/
 config/latest.json
+config/YKAC1Dictionary.json
 release/index.json
 release/SHA256SUMS.txt
 ```
@@ -27,17 +28,25 @@ projects:
 ```powershell
 python Packaging\YKABuildGiteeTree.py `
   --output ..\gitee-publication-staging `
-  --release-id Ver1.1 `
-  --artifact dist\product-windows-x64.exe `
-  --artifact ..\YKAPhone-ver1.0-Preview\dist\product-android.apk `
-  --generated-at 2026-07-23T08:00:00Z
+  --release-id Ver1.2-rc1 `
+  --artifact dist\YSLZMKouWardrobeAutoAnalyzer-Ver1.2-rc1-windows-x64.exe `
+  --artifact ..\YSLZMKouWardrobeAutoAnalyzerPhone\dist\product-android.apk
 ```
+
+The default Android source directory is `..\YSLZMKouWardrobeAutoAnalyzerPhone`.
+The default configuration pair comes from `DatAnDict`. When using `--config`,
+place its signed `YKAC1Dictionary.json` in the same directory. The builder verifies
+both signatures against the PC trust store and checks that the configuration
+uses the dictionary's active catalog.
+It rejects a downgrade from the PC built-in pair and records both files' hashes
+and versions in `release/index.json`.
 
 Add `--strict-release` only for a public release candidate. Strict mode rejects
 known license declaration conflicts, undocumented audio or noncommercial icon
 assets, Android debug signing, an unsigned Windows executable, missing
-third-party notices, incomplete artifact sets, expired configuration, and a
-built-in configuration mismatch.
+third-party notices, incomplete artifact sets, expired configuration, a
+configuration or dictionary mismatch with either app's built-in pair, and a
+trust store mismatch between the two apps.
 
 The output path must not exist or must be an empty ordinary directory. The
 builder preflights all selected files before replacing that empty directory.
@@ -52,8 +61,7 @@ account identifier, secret material, a credential-bearing URL, or an absolute
 machine-local path.
 
 The configuration private key must stay outside both source trees. This tool
-accepts only an already signed public configuration and does not read any
-private key.
+accepts only an already signed public configuration and dictionary.
 
 ## Exit Codes
 

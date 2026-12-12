@@ -13,6 +13,7 @@ from YKAQR import (
     QRMetadata,
 )
 from YKAApp import (
+    AUTO_FINALIZE_TASK_LABEL,
     APP_CODENAME,
     APP_NAME,
     APP_TITLE,
@@ -72,13 +73,31 @@ def test_startup_schedules_environment_check() -> None:
 def test_start_capture_freezes_signed_config_snapshot() -> None:
     app = object.__new__(ReporterApp)
     snapshot = object()
+    events: list[str] = []
+    app._current_report = {"old": True}
+    app._active_session = Path("old-session")
+    app._capture_config_snapshot = object()
+
+    def reset() -> None:
+        events.append("reset")
+        app._current_report = None
+        app._active_session = None
+        app._capture_config_snapshot = None
+
+    app._reset_report_state = mock.Mock(side_effect=reset)
     app._config_manager = mock.Mock()
-    app._config_manager.load_snapshot.return_value = snapshot
-    app._submit = mock.Mock()
+    app._config_manager.load_snapshot.side_effect = lambda: (
+        events.append("snapshot") or snapshot
+    )
+    app._submit = mock.Mock(side_effect=lambda *_args: events.append("submit"))
 
     app.start_capture()
 
     assert app._capture_config_snapshot is snapshot
+    assert app._current_report is None
+    assert app._active_session is None
+    assert events == ["reset", "snapshot", "submit"]
+    app._reset_report_state.assert_called_once_with()
     app._config_manager.load_snapshot.assert_called_once_with()
     app._submit.assert_called_once_with(
         "启动采集",
@@ -89,12 +108,32 @@ def test_start_capture_freezes_signed_config_snapshot() -> None:
 
 def test_release_metadata_is_finalized() -> None:
     assert APP_NAME == "YSLZMKouWardrobeAutoAnalyzer"
-    assert APP_VERSION == "ver1.1"
-    assert APP_CODENAME == "Gnadenfülle"
+    assert APP_VERSION == "Ver1.2 rc1"
+    assert APP_CODENAME == "Glücksblätterteig"
     assert APP_TITLE == (
-        "YSLZMKouWardrobeAutoAnalyzer ver1.1 - Gnadenfülle"
+        "YSLZMKouWardrobeAutoAnalyzer Ver1.2 rc1 - Glücksblätterteig"
     )
     assert SOURCE_REPOSITORY_URL == "https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer"
+
+
+def test_c2_png_uses_its_own_name_and_never_overwrites_capture(tmp_path) -> None:
+    app = object.__new__(ReporterApp)
+    capture = tmp_path / "original.pcapng"
+    capture.write_bytes(b"fixture")
+    app._current_report = {"capture_files": [{"path": str(capture)}]}
+    app._artifact_value = mock.Mock(return_value=(YKAApp.QR_KIND_C2_BASE64, "payload"))
+    app._qr_source_image = mock.Mock()
+    app.busy_var = mock.Mock()
+    target = tmp_path / "qr.png"
+    with mock.patch.object(YKAApp.filedialog, "asksaveasfilename",
+                           side_effect=[str(capture), str(target)]) as choose, \
+            mock.patch.object(YKAApp.messagebox, "showerror") as error:
+        app.save_qr_png()
+        app._qr_source_image.save.assert_not_called()
+        error.assert_called_once()
+        app.save_qr_png()
+    assert choose.call_args.kwargs["initialfile"] == "yka-c2-base64-qr.png"
+    app._qr_source_image.save.assert_called_once_with(target, format="PNG")
 
 
 def test_report_persistence_smoke_covers_cleanup() -> None:
@@ -112,7 +151,7 @@ def test_report_persistence_smoke_covers_cleanup() -> None:
 def test_qr_capacity_feedback_guides_to_compact_transports() -> None:
     error = QRCapacityError("二维码容量不足")
     assert YKAApp.qr_error_text(QR_KIND_COMPRESSED_JSON, error) == (
-        "二维码容量不足；请切换 C1 Base64 或 C1 Base4096"
+        "二维码容量不足；请切换 C2 Base64"
     )
     assert YKAApp.qr_error_text(QR_KIND_C1_BASE64, error) == "二维码容量不足"
 
@@ -130,8 +169,7 @@ def test_qr_capacity_feedback_guides_to_compact_transports() -> None:
     )
     message = YKAApp.qr_metadata_text(QR_KIND_COMPRESSED_JSON, metadata)
     assert "高密度" in message
-    assert "C1 Base64" in message
-    assert "C1 Base4096" in message
+    assert "C2 Base64" in message
 
 
 def test_startup_notices_cover_required_disclosures() -> None:
@@ -294,8 +332,15 @@ def test_raw_import_remains_available_when_compact_generation_fails(
         "persistence": {"state": "final", "path": "report.json"},
     }
     app._report_revision = 4
+    app._capture_config_snapshot = SimpleNamespace(
+        pool_catalog={},
+        compact_catalog={},
+        compact_registry={},
+    )
     app.target_image_width_var = mock.Mock()
     app.target_image_width_var.get.return_value = "261"
+    app.compatibility_mode_var = mock.Mock()
+    app.compatibility_mode_var.get.return_value = True
     app.import_text = object()
     app.import_badge = _BadgeStub()
     app._clear_import_output = mock.Mock()
@@ -322,7 +367,7 @@ def test_raw_import_remains_available_when_compact_generation_fails(
     app._persist_raw_wechat_export = mock.Mock(side_effect=persist_raw)
     with mock.patch.object(
         YKAApp, "generate_import_code_from_report", return_value=import_result
-    ), mock.patch.object(
+    ) as generate, mock.patch.object(
         YKAApp, "build_import_artifacts", side_effect=fail_compact
     ), mock.patch.object(
         YKAApp,
@@ -332,6 +377,7 @@ def test_raw_import_remains_available_when_compact_generation_fails(
         app.generate_wechat_code()
 
     assert events == ["raw_persisted", "compact_failed"]
+    assert generate.call_args.kwargs["compatibility_mode"] is True
     app._replace_text.assert_called_once_with(
         app.import_text,
         raw_json,
@@ -341,6 +387,87 @@ def test_raw_import_remains_available_when_compact_generation_fails(
     assert app.import_badge.label == "原始 JSON 已生成"
     cleanup.assert_called_once_with(app._active_session)
     warning.assert_called_once()
+
+
+def test_automatic_export_metadata_uses_frozen_compatibility_mode(
+    tmp_path: Path,
+) -> None:
+    app = object.__new__(ReporterApp)
+    app._active_session = tmp_path / "session"
+    app._current_report = {
+        "generated_at": "2026-08-05T14:00:00+08:00",
+        "persistence": {"state": "final", "path": "report.json"},
+    }
+    app._report_revision = 9
+    app._capture_config_snapshot = SimpleNamespace(
+        pool_catalog={},
+        compact_catalog={},
+        compact_registry={},
+    )
+    app._auto_import_options = (261, True)
+    app.target_image_width_var = mock.Mock()
+    app.target_image_width_var.get.side_effect = AssertionError(
+        "automatic export must not reread the width control"
+    )
+    app.compatibility_mode_var = mock.Mock()
+    app.compatibility_mode_var.get.side_effect = AssertionError(
+        "automatic export must not reread the compatibility control"
+    )
+    app.import_text = object()
+    app.import_badge = _BadgeStub()
+    app._clear_import_output = mock.Mock()
+    app._replace_text = mock.Mock()
+    app._append_log = mock.Mock()
+    app._set_import_summary = mock.Mock()
+
+    import_result = SimpleNamespace(
+        code='[["p1",0,0]]',
+        records=(SimpleNamespace(pool_key="p1"),),
+        warnings=(),
+        compatibility_mode_applied=True,
+    )
+    export_path = app._active_session / "wechat-export.json"
+    with mock.patch.object(
+        YKAApp, "generate_import_code_from_report", return_value=import_result
+    ) as generate, mock.patch.object(
+        YKAApp, "persist_wechat_export", return_value=export_path
+    ) as persist, mock.patch.object(
+        YKAApp, "build_import_artifacts", side_effect=YKAApp.ArtifactError("stop")
+    ), mock.patch.object(
+        YKAApp,
+        "cleanup_session_capture_files",
+        return_value={"removed_file_count": 1},
+    ), mock.patch.object(YKAApp.messagebox, "showwarning"):
+        app.generate_wechat_code(automatic=True)
+
+    assert generate.call_args.kwargs["target_image_width_px"] == 261
+    assert generate.call_args.kwargs["compatibility_mode"] is True
+    payload = persist.call_args.args[1]
+    assert payload["target_width"] == 261
+    assert payload["compatibility_mode"] == {
+        "enabled": True,
+        "applied": True,
+        "missing_value": 0,
+    }
+
+
+def test_generate_requires_capture_config_snapshot() -> None:
+    app = object.__new__(ReporterApp)
+    app._current_report = {"generated_at": "verification"}
+    app._capture_config_snapshot = None
+    app.target_image_width_var = mock.Mock()
+    app.target_image_width_var.get.return_value = "261"
+    app.import_badge = _BadgeStub()
+    app._clear_import_output = mock.Mock()
+
+    with mock.patch.object(
+        YKAApp, "generate_import_code_from_report"
+    ) as generate, mock.patch.object(YKAApp.messagebox, "showerror") as showerror:
+        app.generate_wechat_code()
+
+    generate.assert_not_called()
+    assert app.import_badge.label == "生成失败"
+    assert "签名配置快照" in showerror.call_args.args[1]
 
 
 def test_gacha_history_shows_only_observed_draw_quantity() -> None:
@@ -435,6 +562,7 @@ def test_live_analysis_is_backgrounded_and_single_flight(tmp_path) -> None:
     build.assert_called_once_with(
         session.resolve(),
         config_snapshot=app._capture_config_snapshot,
+        expected_revision=app._capture_revision(session.resolve()),
     )
     assert app._live_analysis_inflight is True
     assert app._events.qsize() == 1
@@ -480,6 +608,49 @@ def test_persistent_live_decode_error_retries_before_diagnostic(tmp_path) -> Non
     assert app.browse_badges["history"].label == "等待可解码连接"
 
 
+def test_partial_unresolved_live_report_uses_stable_revision_retry(
+    tmp_path: Path,
+) -> None:
+    session = tmp_path / "session"
+    pcap = session / "pcap"
+    pcap.mkdir(parents=True)
+    (pcap / "game.pcapng").write_bytes(b"partial-stream")
+    app = object.__new__(ReporterApp)
+    app._events = queue.Queue()
+    app._live_analysis_generation = 5
+    app._live_analysis_inflight = False
+    app._live_analysis_last_started = 0.0
+    app._live_analysis_last_revision = None
+    app._capture_config_snapshot = object()
+    status = {
+        "state": "capturing",
+        "session_dir": str(session),
+        "capture_has_packets": True,
+    }
+    report = {
+        "protocol_decode": {
+            "status": "partial",
+            "streams": [
+                {
+                    "transport_mode": "unresolved",
+                    "tcp_payload_bytes": 128,
+                    "complete_frames": 0,
+                }
+            ],
+        }
+    }
+    with mock.patch.object(
+        YKAApp.time, "monotonic", return_value=10.0
+    ), mock.patch.object(
+        YKAApp, "build_live_coverage", return_value=report
+    ), mock.patch.object(YKAApp.threading, "Thread", _ImmediateThread):
+        app._maybe_start_live_analysis(status)
+
+    kind, _, payload, _ = app._events.get_nowait()
+    assert kind == "live_retry"
+    assert payload["revision"] == app._capture_revision(session.resolve())
+
+
 def test_live_result_updates_badges_only_for_current_session() -> None:
     app = object.__new__(ReporterApp)
     app._live_analysis_generation = 5
@@ -522,6 +693,161 @@ def test_live_result_updates_badges_only_for_current_session() -> None:
     assert app.browse_badges["history"].label == "已浏览 · 77 池抽数"
 
 
+def test_auto_export_requires_nonempty_direct_wardrobe_evidence() -> None:
+    app = object.__new__(ReporterApp)
+    app._auto_finalize_started = False
+    app._capture_config_snapshot = SimpleNamespace(pool_catalog={})
+    app._auto_import_options = None
+    app.target_image_width_var = mock.Mock()
+    app.target_image_width_var.get.return_value = "261"
+    app.compatibility_mode_var = mock.Mock()
+    app.compatibility_mode_var.get.return_value = True
+
+    def report(level: str, count: int, sources: list[str]) -> dict:
+        return {
+            "protocol_decode": {"status": "partial"},
+            "data_coverage": {
+                "wardrobe_presence": {
+                    "evidence_level": level,
+                    "evidence_sources": sources,
+                    "compatibility_fashion_count": count,
+                }
+            },
+        }
+
+    with mock.patch.object(
+        YKAApp,
+        "generate_import_code_from_report",
+        return_value=SimpleNamespace(records=(object(),)),
+    ) as generate:
+        assert not app._auto_export_ready(report("candidate", 3, ["gamedata_candidate"]))
+        assert not app._auto_export_ready(report("direct", 0, ["direct"]))
+        assert app._auto_export_ready(report("direct", 3, ["direct"]))
+
+    generate.assert_called_once()
+    assert generate.call_args.kwargs == {
+        "target_image_width_px": 261,
+        "compatibility_mode": True,
+    }
+    assert app._auto_import_options == (261, True)
+
+
+def test_live_wardrobe_result_begins_auto_finalize_once() -> None:
+    app = object.__new__(ReporterApp)
+    app._live_analysis_generation = 8
+    app._live_analysis_inflight = True
+    app._live_analysis_last_error = ""
+    app._live_analysis_retry_count = 0
+    app._live_analysis_retry_revision = None
+    app._last_state = "capturing"
+    app._last_capture_session = "session"
+    app._set_live_decode_warning = mock.Mock()
+    app._browse_status_snapshot = mock.Mock(return_value={"badges": {}})
+    app._apply_browse_snapshot = mock.Mock()
+    app._auto_export_ready = mock.Mock(return_value=True)
+    app._begin_auto_finalize = mock.Mock()
+    payload = {
+        "generation": 8,
+        "session_dir": "session",
+        "report": {"data_coverage": {}},
+    }
+
+    app._handle_live_analysis_event("live", payload)
+
+    app._auto_export_ready.assert_called_once_with(payload["report"])
+    app._begin_auto_finalize.assert_called_once_with()
+
+
+def test_auto_finalize_is_one_shot_and_invalidates_live_analysis() -> None:
+    app = object.__new__(ReporterApp)
+    app._auto_finalize_started = False
+    app._busy_count = 0
+    app._last_state = "capturing"
+    events: list[str] = []
+    app._invalidate_live_analysis = mock.Mock(
+        side_effect=lambda: events.append("invalidate")
+    )
+    app._append_log = mock.Mock()
+    app._submit = mock.Mock(side_effect=lambda *_args: events.append("submit"))
+
+    app._begin_auto_finalize()
+    app._begin_auto_finalize()
+
+    assert app._auto_finalize_started is True
+    assert events == ["invalidate", "submit"]
+    app._submit.assert_called_once_with(
+        AUTO_FINALIZE_TASK_LABEL,
+        app._stop_and_build_report,
+        app._show_auto_stopped,
+    )
+
+
+def test_auto_finalize_generates_export_only_after_final_report() -> None:
+    app = object.__new__(ReporterApp)
+    result = {"report": {"persistence": {"state": "final"}}}
+    app._report_revision = 4
+    app._last_import_report_revision = None
+    app._last_raw_import_code = None
+    events: list[str] = []
+    app._show_stopped = mock.Mock(side_effect=lambda _value: events.append("final"))
+
+    def generate(*, automatic: bool = False) -> None:
+        assert automatic is True
+        events.append("export")
+        app._last_import_report_revision = app._report_revision
+        app._last_raw_import_code = "[]"
+
+    app.generate_wechat_code = mock.Mock(side_effect=generate)
+    app._append_log = mock.Mock()
+
+    app._show_auto_stopped(result)
+
+    assert events == ["final", "export"]
+    app.generate_wechat_code.assert_called_once_with(automatic=True)
+    app._append_log.assert_called_once_with(
+        "自动采集、最终分析和导出码生成已完成。"
+    )
+
+
+def test_auto_finalize_error_rearms_detection() -> None:
+    app = object.__new__(ReporterApp)
+    app.root = _RootStub()
+    app._events = queue.Queue()
+    app._events.put(
+        ("error", AUTO_FINALIZE_TASK_LABEL, RuntimeError("stop failed"), None)
+    )
+    app._busy_count = 1
+    app._auto_finalize_started = True
+    app._auto_import_options = (261, True)
+    app._append_log = mock.Mock()
+    app._set_busy = mock.Mock()
+
+    with mock.patch.object(YKAApp.messagebox, "showerror"):
+        app._drain_events()
+
+    assert app._auto_finalize_started is False
+    assert app._auto_import_options is None
+    assert app._busy_count == 0
+
+
+def test_manual_stop_invalidates_live_analysis_before_submit() -> None:
+    app = object.__new__(ReporterApp)
+    events: list[str] = []
+    app._invalidate_live_analysis = mock.Mock(
+        side_effect=lambda: events.append("invalidate")
+    )
+    app._submit = mock.Mock(side_effect=lambda *_args: events.append("submit"))
+
+    app.stop_capture()
+
+    assert events == ["invalidate", "submit"]
+    app._submit.assert_called_once_with(
+        "停止采集并生成报告文件",
+        app._stop_and_build_report,
+        app._show_stopped,
+    )
+
+
 def test_unresolved_server_stream_shows_restart_diagnostic() -> None:
     report = {
         "protocol_decode": {
@@ -543,20 +869,24 @@ def test_unresolved_server_stream_shows_restart_diagnostic() -> None:
     app._live_analysis_generation = 6
     app._live_analysis_inflight = True
     app._live_analysis_last_error = ""
+    app._live_analysis_retry_count = 0
+    app._live_analysis_retry_revision = None
     app._live_decode_warning = ""
     app._last_state = "capturing"
     app._last_capture_session = "session"
     app.capture_traffic_badge = _BadgeStub()
     app.browse_badges = {"history": _BadgeStub()}
     app._append_log = mock.Mock()
-    app._handle_live_analysis_event(
-        "live",
-        {
-            "generation": 6,
-            "session_dir": "session",
-            "report": report,
-        },
-    )
+    payload = {
+        "generation": 6,
+        "session_dir": "session",
+        "revision": (("game.pcapng", 12, 34, 56, 78),),
+        "report": report,
+    }
+    app._handle_live_analysis_event("live_retry", payload)
+    app._handle_live_analysis_event("live_retry", payload)
+    assert app.capture_traffic_badge.label == ""
+    app._handle_live_analysis_event("live_retry", payload)
     assert app.capture_traffic_badge.semantic == "warn"
     assert app.capture_traffic_badge.label == "无法解码 · 请重启游戏连接"
     assert app.browse_badges["history"].label == "等待可解码连接"
@@ -584,13 +914,15 @@ def test_invalidating_live_analysis_resets_retry_budget() -> None:
     app = object.__new__(ReporterApp)
     app._live_analysis_generation = 7
     app._live_analysis_inflight = True
-    app._live_analysis_last_revision = (("game.pcapng", 10, 20),)
+    app._live_analysis_last_revision = (("game.pcapng", 10, 20, 30, 40),)
     app._live_analysis_retry_count = 3
+    app._live_analysis_retry_revision = (("game.pcapng", 10, 20, 30, 40),)
     app._invalidate_live_analysis()
     assert app._live_analysis_generation == 8
     assert app._live_analysis_inflight is False
     assert app._live_analysis_last_revision is None
     assert app._live_analysis_retry_count == 0
+    assert app._live_analysis_retry_revision is None
 
 
 def test_resources_are_loaded_from_structured_source_folders() -> None:
@@ -598,6 +930,7 @@ def test_resources_are_loaded_from_structured_source_folders() -> None:
     assert COMPACT_CATALOG_PATH.is_file()
     assert COMPACT_REGISTRY_PATH.is_file()
     assert PROTOCOL_SPEC_PATH.is_file()
+    assert PROTOCOL_SPEC_PATH.name == "C2-WIRE-SPEC.md"
     assert LICENSE_PATH.is_file()
     license_text = LICENSE_PATH.read_text(encoding="utf-8")
     assert "GNU AFFERO GENERAL PUBLIC LICENSE" in license_text
@@ -612,12 +945,80 @@ def test_closing_an_active_gui_stops_capture_before_destroying() -> None:
     app.root = root
     app._last_state = "capturing"
     app._busy_count = 0
-    with mock.patch.object(YKAApp.messagebox, "askyesno", return_value=True), mock.patch.object(
-        YKAApp, "request_stop", return_value={"state": "stopped"}
-    ) as stop:
+    result = {
+        "status": {"state": "stopped", "analysis_pending": False},
+        "report": {"persistence": {"state": "final", "path": "report.json"}},
+    }
+    app._invalidate_live_analysis = mock.Mock()
+    app._stop_and_build_report = mock.Mock(return_value=result)
+    app._show_stopped = mock.Mock()
+    with mock.patch.object(
+        YKAApp, "current_capture_status", return_value={"state": "not_started"}
+    ), mock.patch.object(YKAApp.messagebox, "askyesno", return_value=True):
         app._on_close()
-    stop.assert_called_once_with(timeout=30.0)
+    app._invalidate_live_analysis.assert_called_once_with()
+    app._stop_and_build_report.assert_called_once_with()
+    app._show_stopped.assert_called_once_with(result)
     assert root.destroyed
+
+
+def test_closing_an_active_gui_stays_open_when_final_report_fails() -> None:
+    root = _RootStub()
+    app = object.__new__(ReporterApp)
+    app.root = root
+    app._last_state = "capturing"
+    app._busy_count = 0
+    app._invalidate_live_analysis = mock.Mock()
+    app._stop_and_build_report = mock.Mock(side_effect=RuntimeError("final failed"))
+    app._show_stopped = mock.Mock()
+    with mock.patch.object(
+        YKAApp, "current_capture_status", return_value={"state": "not_started"}
+    ), mock.patch.object(
+        YKAApp.messagebox, "askyesno", return_value=True
+    ), mock.patch.object(YKAApp.messagebox, "showerror") as showerror:
+        app._on_close()
+    app._show_stopped.assert_not_called()
+    showerror.assert_called_once()
+    assert not root.destroyed
+
+
+def test_closing_checks_runtime_when_gui_state_is_stale() -> None:
+    root = _RootStub()
+    app = object.__new__(ReporterApp)
+    app.root = root
+    app._last_state = "not_started"
+    app._busy_count = 0
+    result = {
+        "status": {"state": "stopped", "analysis_pending": False},
+        "report": {"persistence": {"state": "final", "path": "report.json"}},
+    }
+    app._invalidate_live_analysis = mock.Mock()
+    app._stop_and_build_report = mock.Mock(return_value=result)
+    app._show_stopped = mock.Mock()
+    with mock.patch.object(
+        YKAApp, "current_capture_status", return_value={"state": "capturing"}
+    ), mock.patch.object(YKAApp.messagebox, "askyesno", return_value=True):
+        app._on_close()
+
+    app._stop_and_build_report.assert_called_once_with()
+    assert root.destroyed
+
+
+def test_closing_stays_open_when_runtime_state_cannot_be_confirmed() -> None:
+    root = _RootStub()
+    app = object.__new__(ReporterApp)
+    app.root = root
+    app._last_state = "not_started"
+    app._busy_count = 0
+
+    with mock.patch.object(
+        YKAApp, "current_capture_status", side_effect=OSError("status locked")
+    ), mock.patch.object(YKAApp.messagebox, "showerror") as showerror:
+        app._on_close()
+
+    showerror.assert_called_once()
+    assert "无法确认采集器" in showerror.call_args.args[1]
+    assert not root.destroyed
 
 
 def test_closing_is_blocked_while_start_or_analysis_task_is_busy() -> None:

@@ -16,9 +16,24 @@ import tempfile
 from typing import Iterable, Sequence
 import zipfile
 
+if not __package__:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from YKAConfigManager import (
+    ConfigManager,
+    ConfigRollbackError,
+    ConfigSnapshot,
+    ConfigValidationError,
+    _read_limited,
+)
+
 
 MAX_GIT_FILE_BYTES = 50 * 1024 * 1024
 MAX_RELEASE_ATTACHMENT_BYTES = 100 * 1024 * 1024
+BUILTIN_CONFIG = "YKAConfigBuiltin.json"
+DICTIONARY = "YKAC1Dictionary.json"
+TRUST = "YKAConfigTrust.json"
 
 PC_ROOT_FILES = (
     ".gitattributes",
@@ -27,6 +42,7 @@ PC_ROOT_FILES = (
     "LICENSE",
     "README.md",
     "RELEASE_NOTES.md",
+    "SEA_README.md",
     "THIRD_PARTY_NOTICES.md",
     "YKAApp.py",
     "YKABusiness.py",
@@ -34,14 +50,22 @@ PC_ROOT_FILES = (
     "YKACatalog.py",
     "YKACollector.py",
     "YKACompactCodec.py",
+    "YKAC1Codec4.py",
+    "YKAC1Dictionary.py",
+    "YKAC2.py",
     "YKACompatibility.py",
+    "YKACompatibilityMode.py",
     "YKAConfigManager.py",
     "YKACore.py",
+    "YKADiagnostics.py",
     "YKAEnvironment.py",
+    "YKAExport.py",
+    "YKALanguage.py",
     "YKAOpcodeResolver.py",
     "YKAProtocol.py",
     "YKAQR.py",
     "YKAReport.py",
+    "YKASettings.py",
     "YKAReplay.py",
     "YKAStart.bat",
     "YKATheme.py",
@@ -52,13 +76,24 @@ PC_ROOT_FILES = (
     "YKARequirementsLock.txt",
 )
 
-PC_DATA_FILES = (
+PC_LEGACY_DATA_FILES = (
     "YKACompactCatalog.json",
     "YKACompactRegistry.json",
     "YKACompatibilityProfiles.json",
-    "YKAConfigBuiltin.json",
-    "YKAConfigTrust.json",
+    BUILTIN_CONFIG,
+    TRUST,
+    DICTIONARY,
     "YKAPoolCatalog.json",
+)
+PC_DATA_FILES = (*PC_LEGACY_DATA_FILES, "YKAPoolCatalogSEA.json")
+
+PC_C2_FILES = (
+    "__init__.py",
+    "yka_c2.py",
+    "yka_c2_codec.py",
+    "yka_c2_dictionary.py",
+    "yka_c2_f2.py",
+    "yka_c2_rc.py",
 )
 
 PC_PACKAGING_FILES = (
@@ -66,12 +101,17 @@ PC_PACKAGING_FILES = (
     "YKABuildGiteeTree.md",
     "YKABuildGiteeTree.py",
     "YKABuildSignedConfig.py",
+    "YKASyncContent.py",
     "YKAWindowsVersionInfo.txt",
     "YSLZMKouWardrobeAutoAnalyzer.spec",
 )
 
 PC_TEST_FILES = (
     "YKATestApp.py",
+    "YKATestBusinessCompatibility.py",
+    "YKATestC1Codec4.py",
+    "YKATestC1Dictionary.py",
+    "YKATestC2.py",
     "YKATestCapture.py",
     "YKATestCaptureFeedback.py",
     "YKATestCatalog.py",
@@ -79,16 +119,33 @@ PC_TEST_FILES = (
     "YKATestCompatibility.py",
     "YKATestConfigBundle.py",
     "YKATestConfigManager.py",
+    "YKATestConfigPairs.py",
     "YKATestCore.py",
+    "YKATestDiagnostics.py",
     "YKATestEnvironment.py",
+    "YKATestEvidence.py",
+    "YKATestExport.py",
     "YKATestGiteeTree.py",
+    "YKATestLanguage.py",
     "YKATestProtocol.py",
     "YKATestQR.py",
     "YKATestReport.py",
     "YKATestReplay.py",
+    "YKATestSettings.py",
+    "YKATestSyncContent.py",
     "YKATestTheme.py",
     "YKATestWechatImport.py",
     "YKATestWechatValidation.py",
+)
+
+PC_C2_VECTOR_FILES = (
+    "catalog7.json",
+    "S1.canonical.json",
+    "S2.canonical.json",
+    "S3.canonical.json",
+    "S4.canonical.json",
+    "S5.canonical.json",
+    "vectors.json",
 )
 
 ANDROID_ROOT_FILES = (
@@ -526,26 +583,22 @@ def _walk_allowlisted_tree(
 def _collect_copy_items(pc_root: Path, android_root: Path) -> list[CopyItem]:
     items: dict[PurePosixPath, Path] = {}
 
-    for name in PC_ROOT_FILES:
-        _add_copy_item(items, pc_root / name, PurePosixPath("src", "pc", name))
-    for name in PC_DATA_FILES:
-        _add_copy_item(
-            items,
-            pc_root / "DatAnDict" / name,
-            PurePosixPath("src", "pc", "DatAnDict", name),
-        )
-    for name in PC_PACKAGING_FILES:
-        _add_copy_item(
-            items,
-            pc_root / "Packaging" / name,
-            PurePosixPath("src", "pc", "Packaging", name),
-        )
-    for name in PC_TEST_FILES:
-        _add_copy_item(
-            items,
-            pc_root / "Test" / name,
-            PurePosixPath("src", "pc", "Test", name),
-        )
+    pc_file_groups = (
+        (".", PC_ROOT_FILES),
+        ("DatAnDict", PC_DATA_FILES),
+        ("DatAnDict/legacy", PC_LEGACY_DATA_FILES),
+        ("Packaging", PC_PACKAGING_FILES),
+        ("Test", PC_TEST_FILES),
+        ("Test/c2_vectors", PC_C2_VECTOR_FILES),
+        ("yka_c2", PC_C2_FILES),
+    )
+    for relative, names in pc_file_groups:
+        source = pc_root / relative
+        destination = PurePosixPath("src", "pc", relative)
+        if source.exists() and (not source.is_dir() or _is_reparse_point(source)):
+            raise TreeBuildError([Issue("ALLOWLIST_TREE_INVALID", destination.as_posix())])
+        for name in names:
+            _add_copy_item(items, source / name, destination / name)
     for item in _walk_allowlisted_tree(
         source_root=pc_root / "Docs",
         destination_root=PurePosixPath("src", "pc", "Docs"),
@@ -613,13 +666,13 @@ def _collect_copy_items(pc_root: Path, android_root: Path) -> list[CopyItem]:
     ]
 
 
-def _read_config(path: Path) -> dict[str, object]:
+def _read_config(raw: bytes, path: str) -> dict[str, object]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise TreeBuildError([Issue("CONFIG_INVALID_JSON", path.name)]) from error
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise TreeBuildError([Issue("CONFIG_INVALID_JSON", path)]) from error
     if not isinstance(value, dict):
-        raise TreeBuildError([Issue("CONFIG_NOT_OBJECT", path.name)])
+        raise TreeBuildError([Issue("CONFIG_NOT_OBJECT", path)])
     required = {
         "schema_version",
         "config_version",
@@ -635,15 +688,48 @@ def _read_config(path: Path) -> dict[str, object]:
         "signature",
     }
     if not required.issubset(value):
-        raise TreeBuildError([Issue("CONFIG_MISSING_REQUIRED_FIELDS", path.name)])
+        raise TreeBuildError([Issue("CONFIG_MISSING_REQUIRED_FIELDS", path)])
     signature = value.get("signature")
     if not isinstance(signature, dict) or not {
         "algorithm",
         "key_id",
         "value",
     }.issubset(signature):
-        raise TreeBuildError([Issue("CONFIG_SIGNATURE_METADATA_INVALID", path.name)])
+        raise TreeBuildError([Issue("CONFIG_SIGNATURE_METADATA_INVALID", path)])
     return value
+
+
+def _validate_release_pair(
+    pc_root: Path,
+    config_raw: bytes,
+    dictionary_raw: bytes,
+    generated_at: datetime,
+) -> ConfigSnapshot:
+    assets = pc_root / "DatAnDict"
+    manager = ConfigManager(
+        trust_path=assets / TRUST,
+        remote_url="",
+        now=lambda: generated_at,
+    )
+    try:
+        candidate = manager.validate_pair(
+            config_raw, dictionary_raw, source="release", enforce_expiry=False
+        )
+    except ConfigValidationError as error:
+        raise TreeBuildError([Issue("CONFIG_PAIR_INVALID", "config")]) from error
+    if candidate.dictionary is None or candidate.compact_catalog != candidate.dictionary.active_catalog:
+        raise TreeBuildError([Issue("CONFIG_ACTIVE_CATALOG_MISMATCH", "config")])
+
+    try:
+        builtin = (_read_limited(assets / BUILTIN_CONFIG), _read_limited(assets / DICTIONARY))
+        if builtin != (config_raw, dictionary_raw):
+            baseline = manager.validate_pair(*builtin, source="builtin", enforce_expiry=False)
+            manager._check_upgrade(candidate, baseline)
+    except ConfigValidationError as error:
+        raise TreeBuildError([Issue("PC_BUILTIN_PAIR_INVALID", "src/pc/DatAnDict")]) from error
+    except ConfigRollbackError as error:
+        raise TreeBuildError([Issue("CONFIG_PAIR_ROLLBACK", "config")]) from error
+    return candidate
 
 
 def _artifact_media_type(path: Path) -> str:
@@ -766,7 +852,8 @@ def _strict_release_issues(
     *,
     pc_root: Path,
     android_root: Path,
-    config_source: Path,
+    config_raw: bytes,
+    dictionary_raw: bytes,
     config: dict[str, object],
     artifacts: Sequence[ArtifactRecord],
     generated_at: datetime,
@@ -876,23 +963,19 @@ def _strict_release_issues(
         if suffix == ".exe" and not _pe_has_certificate_table(record.path):
             issues.append(Issue("WINDOWS_AUTHENTICODE_MISSING", record.name))
 
-    builtin = pc_root / "DatAnDict" / "YKAConfigBuiltin.json"
-    android_builtin = (
-        android_root
-        / "app"
-        / "src"
-        / "main"
-        / "assets"
-        / "yka"
-        / "YKAConfigBuiltin.json"
-    )
-    if not builtin.is_file() or builtin.read_bytes() != config_source.read_bytes():
-        issues.append(Issue("PC_BUILTIN_CONFIG_MISMATCH", "src/pc"))
-    if (
-        not android_builtin.is_file()
-        or android_builtin.read_bytes() != config_source.read_bytes()
-    ):
-        issues.append(Issue("ANDROID_BUILTIN_CONFIG_MISMATCH", "src/android"))
+    pc_assets = pc_root / "DatAnDict"
+    android_assets = android_root / "app" / "src" / "main" / "assets" / "yka"
+    for assets, platform in ((pc_assets, "PC"), (android_assets, "ANDROID")):
+        for filename, raw, kind in (
+            (BUILTIN_CONFIG, config_raw, "CONFIG"),
+            (DICTIONARY, dictionary_raw, "DICTIONARY"),
+        ):
+            path = assets / filename
+            if not path.is_file() or path.read_bytes() != raw:
+                issues.append(Issue(f"{platform}_BUILTIN_{kind}_MISMATCH", f"src/{platform.lower()}"))
+    android_trust = android_assets / TRUST
+    if not android_trust.is_file() or android_trust.read_bytes() != (pc_assets / TRUST).read_bytes():
+        issues.append(Issue("ANDROID_BUILTIN_TRUST_MISMATCH", "src/android"))
 
     expires_at = config.get("expires_at")
     if not isinstance(expires_at, str):
@@ -990,6 +1073,7 @@ def _validate_staged_tree(stage: Path) -> None:
         PurePosixPath("src", "pc"),
         PurePosixPath("src", "android"),
         PurePosixPath("config", "latest.json"),
+        PurePosixPath("config", DICTIONARY),
         PurePosixPath("release", "index.json"),
         PurePosixPath("release", "SHA256SUMS.txt"),
     }
@@ -1012,21 +1096,35 @@ def _validate_staged_tree(stage: Path) -> None:
 def build_tree(options: BuildOptions) -> dict[str, object]:
     pc_root, android_root, config_source, output = _validate_options(options)
     generated_at = _normalized_generated_at(options.generated_at)
-    config = _read_config(config_source)
+    config_destination = PurePosixPath("config", "latest.json")
+    dictionary_destination = PurePosixPath("config", DICTIONARY)
+    dictionary_source = config_source.with_name(DICTIONARY)
+    if not dictionary_source.is_file():
+        raise TreeBuildError([Issue("DICTIONARY_SOURCE_MISSING", dictionary_destination.as_posix())])
+    if _is_reparse_point(dictionary_source):
+        raise TreeBuildError([Issue("REPARSE_POINT_REJECTED", dictionary_destination.as_posix())])
+    try:
+        config_raw = _read_limited(config_source)
+        dictionary_raw = _read_limited(dictionary_source)
+    except ConfigValidationError as error:
+        raise TreeBuildError([Issue("CONFIG_PAIR_UNREADABLE", "config")]) from error
+    config = _read_config(config_raw, config_destination.as_posix())
+    snapshot = _validate_release_pair(pc_root, config_raw, dictionary_raw, generated_at)
     artifacts = _collect_artifacts(options.artifacts)
     copy_items = _collect_copy_items(pc_root, android_root)
 
     issues = _validate_required_sources(pc_root, android_root)
     for item in copy_items:
         issues.extend(_security_issues(item.source, item.destination))
-    config_destination = PurePosixPath("config", "latest.json")
     issues.extend(_security_issues(config_source, config_destination))
+    issues.extend(_security_issues(dictionary_source, dictionary_destination))
     if options.strict_release:
         issues.extend(
             _strict_release_issues(
                 pc_root=pc_root,
                 android_root=android_root,
-                config_source=config_source,
+                config_raw=config_raw,
+                dictionary_raw=dictionary_raw,
                 config=config,
                 artifacts=artifacts,
                 generated_at=generated_at,
@@ -1048,10 +1146,13 @@ def build_tree(options: BuildOptions) -> dict[str, object]:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item.source, destination)
 
-        config_target = stage / "config" / "latest.json"
+        config_target = stage / config_destination
+        dictionary_target = stage / dictionary_destination
         config_target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(config_source, config_target)
+        config_target.write_bytes(config_raw)
+        dictionary_target.write_bytes(dictionary_raw)
         config_sha256 = _sha256_file(config_target)
+        dictionary_sha256 = _sha256_file(dictionary_target)
 
         index = {
             "schema_version": 1,
@@ -1063,11 +1164,18 @@ def build_tree(options: BuildOptions) -> dict[str, object]:
                 "android": "src/android",
             },
             "config": {
-                "path": "config/latest.json",
-                "config_id": config.get("config_id"),
-                "config_version": config.get("config_version"),
+                "path": config_destination.as_posix(),
+                "config_id": snapshot.config_id,
+                "config_version": snapshot.config_version,
                 "bytes": config_target.stat().st_size,
                 "sha256": config_sha256,
+            },
+            "dictionary": {
+                "path": dictionary_destination.as_posix(),
+                "dictionary_id": snapshot.dictionary.dictionary_id,
+                "dictionary_version": snapshot.dictionary.dictionary_version,
+                "bytes": dictionary_target.stat().st_size,
+                "sha256": dictionary_sha256,
             },
             "artifacts": [
                 {
@@ -1102,6 +1210,7 @@ def build_tree(options: BuildOptions) -> dict[str, object]:
             "source_files": len(copy_items),
             "artifact_count": len(artifacts),
             "config_sha256": config_sha256,
+            "dictionary_sha256": dictionary_sha256,
         }
     finally:
         if not completed and stage.exists():
@@ -1130,12 +1239,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--android-root",
         type=Path,
-        default=workspace_root / "YKAPhone-ver1.0-Preview",
+        default=workspace_root / "YSLZMKouWardrobeAutoAnalyzerPhone",
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=project_root / "DatAnDict" / "YKAConfigBuiltin.json",
+        default=project_root / "DatAnDict" / BUILTIN_CONFIG,
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--release-id", required=True)

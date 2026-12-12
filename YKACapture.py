@@ -35,6 +35,8 @@ _LEGACY_CAPTURE_BACKEND_ENV = "YSLZM_CAPTURE_BACKEND"
 _LEGACY_CAPTURE_INTERFACE_ENV = "YSLZM_CAPTURE_INTERFACE"
 PCAPNG_SECTION_HEADER = b"\x0a\x0d\x0d\x0a"
 PCAPNG_PACKET_BLOCK_TYPES = {0x00000002, 0x00000003, 0x00000006}
+SCAPY_FLUSH_INTERVAL_SECONDS = 0.25
+SCAPY_ROTATION_CHECK_PACKET_INTERVAL = 256
 
 _VIRTUAL_INTERFACE_TOKENS = (
     "bluetooth",
@@ -118,7 +120,7 @@ def _run_text(
 
 
 def _npcap_paths() -> list[Path]:
-    windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    windows = Path(os.environ.get("WINDIR") or os.environ.get("SystemDrive", "C:") + "/Windows")
     return [
         windows / "System32" / "Npcap" / "wpcap.dll",
         windows / "System32" / "Npcap" / "Packet.dll",
@@ -579,6 +581,7 @@ class CaptureManager:
         self.last_error: str | None = None
         self._scapy_started: Any = None
         self._scapy_error: str | None = None
+        self._scapy_last_flush = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -774,12 +777,44 @@ class CaptureManager:
         if self.stopping or self._scapy_error is not None:
             return
         try:
+            if self.writer is None:
+                raise RuntimeError("Scapy capture writer is unavailable")
             self.writer.write(packet)
-            self.writer.flush()
             self.packet_count += 1
             self.capture_has_packets = True
             self.current_file_packet_count += 1
-            self._rotate_scapy_writer_if_needed()
+            now = time.monotonic()
+            periodic_rotation_check = (
+                self.current_file_packet_count
+                % SCAPY_ROTATION_CHECK_PACKET_INTERVAL
+                == 0
+            )
+            writer_position: int | None = None
+            writer_stream = getattr(self.writer, "f", None)
+            if writer_stream is not None:
+                try:
+                    position = writer_stream.tell()
+                    if isinstance(position, int) and position >= 0:
+                        writer_position = position
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
+            size_limit_reached = bool(
+                writer_position is not None
+                and writer_position >= CAPTURE_FILESIZE_KIB * 1024
+            )
+            rotation_due = size_limit_reached or (
+                writer_position is None and periodic_rotation_check
+            )
+            if (
+                self.current_file_packet_count == 1
+                or rotation_due
+                or now - self._scapy_last_flush
+                >= SCAPY_FLUSH_INTERVAL_SECONDS
+            ):
+                self.writer.flush()
+                self._scapy_last_flush = now
+            if rotation_due:
+                self._rotate_scapy_writer_if_needed()
         except Exception as error:
             self._scapy_error = f"{type(error).__name__}: {error}"
 

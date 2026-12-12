@@ -255,6 +255,99 @@ def test_capture_manager_retries_initial_start(monkeypatch: pytest.MonkeyPatch, 
     assert manager.failed is False
 
 
+def test_scapy_packet_callback_batches_flush_and_rotation_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    manager = capture.CaptureManager(
+        tmp_path,
+        "scapy",
+        ["test-interface"],
+        ["Test"],
+        tmp_path / "events.jsonl",
+        "tcp port 9227",
+    )
+
+    class Writer:
+        def __init__(self) -> None:
+            self.writes = 0
+            self.flushes = 0
+
+        def write(self, _packet: object) -> None:
+            self.writes += 1
+
+        def flush(self) -> None:
+            self.flushes += 1
+
+    writer = Writer()
+    manager.writer = writer
+    rotation_checks = 0
+
+    def check_rotation() -> None:
+        nonlocal rotation_checks
+        rotation_checks += 1
+
+    monkeypatch.setattr(manager, "_rotate_scapy_writer_if_needed", check_rotation)
+    monkeypatch.setattr(capture.time, "monotonic", lambda: 100.0)
+
+    for packet_index in range(capture.SCAPY_ROTATION_CHECK_PACKET_INTERVAL):
+        manager._on_scapy_packet(packet_index)
+
+    assert writer.writes == capture.SCAPY_ROTATION_CHECK_PACKET_INTERVAL
+    assert writer.flushes == 2
+    assert rotation_checks == 1
+    assert manager.packet_count == capture.SCAPY_ROTATION_CHECK_PACKET_INTERVAL
+    assert manager.capture_has_packets is True
+
+    monkeypatch.setattr(capture.time, "monotonic", lambda: 100.3)
+    manager._on_scapy_packet("low-rate-packet")
+
+    assert writer.flushes == 3
+    assert rotation_checks == 1
+
+
+def test_scapy_packet_callback_rotates_immediately_at_writer_size_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    manager = capture.CaptureManager(
+        tmp_path,
+        "scapy",
+        ["test-interface"],
+        ["Test"],
+        tmp_path / "events.jsonl",
+        "tcp port 9227",
+    )
+
+    class Writer:
+        def __init__(self) -> None:
+            self.f = SimpleNamespace(
+                tell=lambda: capture.CAPTURE_FILESIZE_KIB * 1024
+            )
+            self.flushes = 0
+
+        def write(self, _packet: object) -> None:
+            pass
+
+        def flush(self) -> None:
+            self.flushes += 1
+
+    writer = Writer()
+    manager.writer = writer
+    rotation_checks: list[bool] = []
+    monkeypatch.setattr(
+        manager,
+        "_rotate_scapy_writer_if_needed",
+        lambda: rotation_checks.append(True),
+    )
+    monkeypatch.setattr(capture.time, "monotonic", lambda: 100.0)
+
+    manager._on_scapy_packet("one-large-packet")
+
+    assert writer.flushes == 1
+    assert rotation_checks == [True]
+
+
 def test_broad_capture_segments_are_bounded_by_ring(tmp_path: Path) -> None:
     manager = capture.CaptureManager(
         tmp_path,

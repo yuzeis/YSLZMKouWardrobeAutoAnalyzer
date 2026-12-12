@@ -25,9 +25,9 @@ else:
 RUNTIME_DIR = DATA_ROOT / "runtime"
 SESSIONS_DIR = DATA_ROOT / "sessions"
 
-WIRESHARK_DIR = Path(
-    os.environ.get("YKA_WIRESHARK_DIR", r"C:\Program Files\Wireshark")
-)
+_PROGRAM_FILES = Path(os.environ.get("ProgramFiles") or
+                      (os.environ.get("SystemDrive", "C:") + "/Program Files"))
+WIRESHARK_DIR = Path(os.environ.get("YKA_WIRESHARK_DIR") or _PROGRAM_FILES / "Wireshark")
 DUMPCAP_PATH = WIRESHARK_DIR / "dumpcap.exe"
 
 _CUSTOM_LAUNCHER = os.environ.get("YKA_LAUNCHER", "").strip()
@@ -35,15 +35,10 @@ KNOWN_LAUNCHERS = tuple(
     path
     for path in (
         Path(_CUSTOM_LAUNCHER) if _CUSTOM_LAUNCHER else None,
-        Path(r"C:\Program Files\LifeMakeoverLauncher_ob_zh_20\yslzmLoader.exe"),
-        Path(r"C:\Program Files\LifeMakeoverLauncher_ob_zh_20\yslzmLoader1.exe"),
-        Path(
-            r"C:\Program Files\LifeMakeoverLauncher_ob_zh_20\Launcher\yslzmLauncher.exe"
-        ),
-        Path(r"C:\Program Files\LifeMakeoverLauncher_ob_zh_504\yslzmLoader.exe"),
-        Path(r"C:\Program Files\LifeMakeoverLauncher_ob_zh_504\yslzmLoader1.exe"),
-        Path(
-            r"C:\Program Files\LifeMakeoverLauncher_ob_zh_504\Launcher\yslzmLauncher.exe"
+        *(
+            _PROGRAM_FILES / f"LifeMakeoverLauncher_ob_zh_{channel}" / executable
+            for channel in ("20", "504")
+            for executable in ("yslzmLoader.exe", "yslzmLoader1.exe", "Launcher/yslzmLauncher.exe")
         ),
     )
     if path is not None

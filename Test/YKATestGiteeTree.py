@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,6 +12,7 @@ import pytest
 
 from Packaging.YKABuildGiteeTree import (
     BuildOptions,
+    ConfigManager,
     MAX_GIT_FILE_BYTES,
     TreeBuildError,
     build_tree,
@@ -18,6 +20,8 @@ from Packaging.YKABuildGiteeTree import (
 
 
 GENERATED_AT = datetime(2027, 1, 1, tzinfo=timezone.utc)
+SIGNED_ASSETS = Path(__file__).resolve().parents[1] / "DatAnDict"
+DICTIONARY = "YKAC1Dictionary.json"
 
 
 def _write(path: Path, value: str | bytes) -> Path:
@@ -29,50 +33,10 @@ def _write(path: Path, value: str | bytes) -> Path:
     return path
 
 
-def _config() -> dict[str, object]:
-    return {
-        "schema_version": 1,
-        "config_version": 7,
-        "config_id": "fixture-v00000007",
-        "issued_at": "2026-12-01T00:00:00Z",
-        "expires_at": "2030-01-01T00:00:00Z",
-        "target_package": "com.zulong.yslzm",
-        "content_sha256": {
-            "compatibility_profiles": "fixture",
-            "compact_catalog": "fixture",
-            "compact_registry": "fixture",
-            "pool_catalog": "fixture",
-        },
-        "compatibility_profiles": {"schema_version": 1, "profiles": []},
-        "compact_catalog": {"schema_version": 1, "catalog_id": "fixture"},
-        "compact_registry": {"schema_version": 1, "catalogs": {}},
-        "pool_catalog": {"schema_version": 5, "pools": []},
-        "signature": {
-            "algorithm": "RSA-3072-PKCS1-v1_5-SHA256",
-            "key_id": "fixture-public-key",
-            "value": "QUJDRA==",
-        },
-    }
-
-
 def _fixture_roots(tmp_path: Path) -> tuple[Path, Path, Path]:
     pc_root = tmp_path / "pc"
     android_root = tmp_path / "android"
     config_path = pc_root / "DatAnDict" / "YKAConfigBuiltin.json"
-    config_bytes = (
-        json.dumps(_config(), ensure_ascii=False, indent=2) + "\n"
-    ).encode("utf-8")
-    trust_bytes = (
-        json.dumps(
-            {
-                "schema_version": 1,
-                "keys": [{"key_id": "fixture-public-key", "exponent": 65537}],
-            },
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
-
     _write(pc_root / "LICENSE", "GNU GENERAL PUBLIC LICENSE Version 2\n")
     _write(pc_root / "README.md", "# Fixture\n")
     _write(pc_root / "THIRD_PARTY_NOTICES.md", "Scapy | GPL-2.0-only\n")
@@ -83,8 +47,6 @@ def _fixture_roots(tmp_path: Path) -> tuple[Path, Path, Path]:
     )
     _write(pc_root / "YKAReport.py", "def render():\n    return {}\n")
     _write(pc_root / "YKARequirementsLock.txt", "scapy==2.7.0\n")
-    _write(config_path, config_bytes)
-    _write(pc_root / "DatAnDict" / "YKAConfigTrust.json", trust_bytes)
     _write(pc_root / "Docs" / "guide.md", "# Guide\n")
     _write(
         pc_root / "Packaging" / "YSLZMKouWardrobeAutoAnalyzer.spec",
@@ -119,8 +81,10 @@ def _fixture_roots(tmp_path: Path) -> tuple[Path, Path, Path]:
         "package fixture;\npublic final class CaptureService {}\n",
     )
     asset_root = android_root / "app" / "src" / "main" / "assets" / "yka"
-    _write(asset_root / "YKAConfigBuiltin.json", config_bytes)
-    _write(asset_root / "YKAConfigTrust.json", trust_bytes)
+    for name in (config_path.name, "YKAConfigTrust.json", DICTIONARY):
+        raw = (SIGNED_ASSETS / name).read_bytes()
+        _write(config_path.parent / name, raw)
+        _write(asset_root / name, raw)
     return pc_root, android_root, config_path
 
 
@@ -223,6 +187,8 @@ def test_builds_exact_source_config_and_release_shape_without_binaries(
         / "AndroidManifest.xml"
     ).is_file()
     assert (output / "config" / "latest.json").read_bytes() == config_path.read_bytes()
+    dictionary = config_path.with_name(DICTIONARY).read_bytes()
+    assert (output / "config" / DICTIONARY).read_bytes() == dictionary
     assert {path.name for path in (output / "release").iterdir()} == {
         "index.json",
         "SHA256SUMS.txt",
@@ -232,6 +198,14 @@ def test_builds_exact_source_config_and_release_shape_without_binaries(
     assert not list(output.rglob("*.pcap*"))
 
     index = json.loads((output / "release" / "index.json").read_text())
+    dictionary_document = json.loads(dictionary)
+    assert index["dictionary"] == {
+        "path": f"config/{DICTIONARY}",
+        "dictionary_id": dictionary_document["dictionary_id"],
+        "dictionary_version": dictionary_document["dictionary_version"],
+        "bytes": len(dictionary),
+        "sha256": hashlib.sha256(dictionary).hexdigest().upper(),
+    }
     assert [item["name"] for item in index["artifacts"]] == [
         "fixture-release.apk",
         "fixture-release.exe",
@@ -243,6 +217,66 @@ def test_builds_exact_source_config_and_release_shape_without_binaries(
     sums = (output / "release" / "SHA256SUMS.txt").read_text()
     assert hashlib.sha256(apk.read_bytes()).hexdigest().upper() in sums
     assert hashlib.sha256(exe.read_bytes()).hexdigest().upper() in sums
+
+
+def test_allowlists_explicit_pc_release_files_without_user_files(tmp_path: Path) -> None:
+    pc_root, android_root, config_path = _fixture_roots(tmp_path)
+    allowlisted = (
+        "SEA_README.md",
+        "YKAC2.py",
+        "YKADiagnostics.py",
+        "YKAExport.py",
+        "YKALanguage.py",
+        "DatAnDict/YKAPoolCatalogSEA.json",
+        "DatAnDict/legacy/YKAC1Dictionary.json",
+        "DatAnDict/legacy/YKACompactCatalog.json",
+        "DatAnDict/legacy/YKACompactRegistry.json",
+        "DatAnDict/legacy/YKACompatibilityProfiles.json",
+        "DatAnDict/legacy/YKAConfigBuiltin.json",
+        "DatAnDict/legacy/YKAConfigTrust.json",
+        "DatAnDict/legacy/YKAPoolCatalog.json",
+        "Packaging/YKASyncContent.py",
+        "Test/YKATestC2.py",
+        "Test/YKATestConfigPairs.py",
+        "Test/YKATestDiagnostics.py",
+        "Test/YKATestEvidence.py",
+        "Test/YKATestExport.py",
+        "Test/YKATestLanguage.py",
+        "Test/YKATestSyncContent.py",
+        "Test/c2_vectors/catalog7.json",
+        "Test/c2_vectors/S1.canonical.json",
+        "Test/c2_vectors/S2.canonical.json",
+        "Test/c2_vectors/S3.canonical.json",
+        "Test/c2_vectors/S4.canonical.json",
+        "Test/c2_vectors/S5.canonical.json",
+        "Test/c2_vectors/vectors.json",
+        "yka_c2/__init__.py",
+        "yka_c2/yka_c2.py",
+        "yka_c2/yka_c2_codec.py",
+        "yka_c2/yka_c2_dictionary.py",
+        "yka_c2/yka_c2_f2.py",
+        "yka_c2/yka_c2_rc.py",
+    )
+    local_files = (
+        "personal-notes.md",
+        "DatAnDict/user.json",
+        "DatAnDict/legacy/user.json",
+        "Packaging/personal.py",
+        "Test/YKATestLocal.py",
+        "Test/c2_vectors/user.json",
+        "yka_c2/personal.py",
+    )
+    for name in (*allowlisted, *local_files):
+        _write(pc_root / name, "fixture\n")
+
+    output = tmp_path / "publication"
+    build_tree(_options(
+        pc_root=pc_root, android_root=android_root, config_path=config_path, output=output
+    ))
+
+    published_pc = output / "src" / "pc"
+    assert all((published_pc / name).read_text() == "fixture\n" for name in allowlisted)
+    assert all(not (published_pc / name).exists() for name in local_files)
 
 
 def test_accepts_an_existing_empty_output_directory(tmp_path: Path) -> None:
@@ -264,7 +298,7 @@ def test_accepts_an_existing_empty_output_directory(tmp_path: Path) -> None:
 
 def test_rejects_config_without_compact_registry(tmp_path: Path) -> None:
     pc_root, android_root, config_path = _fixture_roots(tmp_path)
-    incomplete = _config()
+    incomplete = json.loads(config_path.read_bytes())
     incomplete.pop("compact_registry")
     _write(
         config_path,
@@ -283,6 +317,61 @@ def test_rejects_config_without_compact_registry(tmp_path: Path) -> None:
 
     assert "CONFIG_MISSING_REQUIRED_FIELDS" in _issue_codes(caught.value)
     assert not (tmp_path / "publication").exists()
+
+
+@pytest.mark.parametrize("missing", (False, True))
+def test_rejects_invalid_or_missing_signed_dictionary(tmp_path: Path, missing: bool) -> None:
+    pc_root, android_root, builtin = _fixture_roots(tmp_path)
+    config_path = _write(tmp_path / "release" / "latest.json", builtin.read_bytes())
+    if not missing:
+        dictionary = json.loads(builtin.with_name(DICTIONARY).read_bytes())
+        signature = dictionary["signature"]
+        value = signature["value"]
+        signature["value"] = ("A" if value[0] != "A" else "B") + value[1:]
+        _write(config_path.with_name(DICTIONARY), json.dumps(dictionary, ensure_ascii=False))
+    output = tmp_path / "publication"
+
+    with pytest.raises(TreeBuildError) as caught:
+        build_tree(_options(
+            pc_root=pc_root, android_root=android_root, config_path=config_path, output=output
+        ))
+
+    expected = "DICTIONARY_SOURCE_MISSING" if missing else "CONFIG_PAIR_INVALID"
+    assert _issue_codes(caught.value) == {expected}
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("expected", ("CONFIG_PAIR_ROLLBACK", "CONFIG_ACTIVE_CATALOG_MISMATCH"))
+def test_rejects_a_stale_signed_release_pair(tmp_path, monkeypatch, expected) -> None:
+    pc_root, android_root, builtin = _fixture_roots(tmp_path)
+    config_path = _write(tmp_path / "release" / "latest.json", builtin.read_bytes())
+    dictionary = builtin.with_name(DICTIONARY).read_bytes()
+    _write(config_path.with_name(DICTIONARY), b"\n" + dictionary)
+
+    validate_pair = ConfigManager.validate_pair
+
+    def validate_with_stale_release_dictionary(self, raw, dictionary_raw, **kwargs):
+        pair = validate_pair(self, raw, dictionary_raw, **kwargs)
+        if dictionary_raw == dictionary:
+            return pair
+        current = pair.dictionary
+        if expected == "CONFIG_PAIR_ROLLBACK":
+            stale = replace(current, dictionary_version=current.dictionary_version - 1)
+        else:
+            older_catalog = next(key for key in current.catalogs if key != current.active_catalog_id)
+            stale = replace(current, active_catalog_id=older_catalog)
+        return replace(pair, dictionary=stale)
+
+    monkeypatch.setattr(ConfigManager, "validate_pair", validate_with_stale_release_dictionary)
+    output = tmp_path / "publication"
+
+    with pytest.raises(TreeBuildError) as caught:
+        build_tree(_options(
+            pc_root=pc_root, android_root=android_root, config_path=config_path, output=output
+        ))
+
+    assert _issue_codes(caught.value) == {expected}
+    assert not output.exists()
 
 
 def test_rejects_a_nonempty_output_without_touching_it(tmp_path: Path) -> None:
@@ -405,6 +494,9 @@ def test_strict_release_aggregates_current_class_blockers(tmp_path: Path) -> Non
     pc_root, android_root, config_path = _fixture_roots(tmp_path)
     _write(pc_root / "LICENSE", "GNU AFFERO GENERAL PUBLIC LICENSE Version 3\n")
     (android_root / "THIRD_PARTY_NOTICES.md").unlink()
+    android_assets = android_root / "app" / "src" / "main" / "assets" / "yka"
+    _write(android_assets / DICTIONARY, b"\n" + config_path.with_name(DICTIONARY).read_bytes())
+    _write(android_assets / "YKAConfigTrust.json", b"{}")
     _write(
         android_root
         / "app"
@@ -460,5 +552,7 @@ def test_strict_release_aggregates_current_class_blockers(tmp_path: Path) -> Non
         "ANDROID_AUDIO_LICENSE_MISSING",
         "ANDROID_DEBUG_SIGNING_BLOCKED",
         "WINDOWS_AUTHENTICODE_MISSING",
+        "ANDROID_BUILTIN_DICTIONARY_MISMATCH",
+        "ANDROID_BUILTIN_TRUST_MISMATCH",
     }.issubset(_issue_codes(caught.value))
     assert not (tmp_path / "publication").exists()

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from contextlib import contextmanager
+import time
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -14,7 +17,8 @@ import sys
 import threading
 from typing import Any, Callable
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
+from YKAC2 import C2Dictionary, load_dictionary_bytes, validate_pool_subset
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from YKACore import DATA_ROOT, PROJECT_ROOT, append_jsonl, atomic_write_json, now_iso
@@ -205,6 +209,7 @@ class ConfigSnapshot:
     _compact_catalog_json: str
     _compact_registry_json: str
     _pool_catalog_json: str
+    dictionary: C2Dictionary | None = None
 
     @staticmethod
     def _fresh(value: str) -> dict[str, Any]:
@@ -235,6 +240,10 @@ class ConfigSnapshot:
             "config_version": self.config_version,
             "source": self.source,
             "bundle_sha256": self.bundle_sha256,
+            "dictionary_id": self.dictionary.dictionary_id if self.dictionary else None,
+            "dictionary_version": self.dictionary.dictionary_version if self.dictionary else None,
+            "catalog_id": self.compact_catalog["catalog_id"],
+            "export_format": self.dictionary.export_format_version if self.dictionary else None,
         }
 
 
@@ -365,6 +374,7 @@ class ConfigManager:
         *,
         data_root: Path | None = None,
         builtin_path: Path | None = None,
+        dictionary_path: Path | None = None,
         trust_path: Path | None = None,
         remote_url: str | None = None,
         now: Callable[[], datetime] | None = None,
@@ -380,14 +390,21 @@ class ConfigManager:
             trust_path
             or resource_root / "DatAnDict" / "YKAConfigTrust.json"
         ).resolve()
-        self.current_path = self.config_root / "current.json"
-        self.previous_path = self.config_root / "previous.json"
-        self.state_path = self.config_root / "state.json"
+        self.dictionary_path = (dictionary_path or self.builtin_path.with_name("YKAC1Dictionary.json")).resolve()
+        self.state_path = self.config_root / "pair-state.json"
+        self._last_check = None
+        self.last_result = ""
+        self.last_error = ""
         self.events_path = self.config_root / "events.jsonl"
         configured_url = os.environ.get(CONFIG_URL_ENV, "").strip()
         self.remote_url = (
             remote_url if remote_url is not None else configured_url or DEFAULT_REMOTE_URL
         )
+        try:
+            self.dictionary_url = urljoin(self.remote_url, "YKAC1Dictionary.json") if self.remote_url else ""
+        except ValueError:
+            # A malformed environment override must not disable local data.
+            self.dictionary_url = ""
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._fetcher = fetcher
         self._lock = threading.RLock()
@@ -523,9 +540,9 @@ class ConfigManager:
         pool = sections["pool_catalog"]
         if profiles.get("schema_version") != 1:
             raise ConfigValidationError("unsupported compatibility profile schema")
-        if compact.get("schema_version") != 1:
+        if compact.get("schema_version") != 2:
             raise ConfigValidationError("unsupported compact catalog schema")
-        if registry.get("schema_version") != 1:
+        if registry.get("schema_version") != 2:
             raise ConfigValidationError("unsupported compact registry schema")
         if pool.get("schema_version") != 5:
             raise ConfigValidationError("unsupported pool catalog schema")
@@ -546,7 +563,7 @@ class ConfigManager:
         if active is None:
             raise ConfigValidationError("active compatibility profile is missing")
         compact_id = compact.get("catalog_id")
-        if active.get("catalog_bundle_id") != compact_id:
+        if type(compact_id) is not int or not 1 <= compact_id <= 65535 or active.get("catalog_bundle_id") != f"{compact_id:08d}":
             raise ConfigValidationError("profile and compact catalog are not bound")
         package_names = active.get("package_names")
         if (
@@ -606,8 +623,7 @@ class ConfigManager:
         registry_catalogs = registry.get("catalogs")
         if (
             not isinstance(registry_catalogs, dict)
-            or not isinstance(compact_id, str)
-            or registry_catalogs.get(compact_id) != compact.get("content_sha256")
+            or registry_catalogs.get(str(compact_id)) != compact.get("content_sha256")
         ):
             raise ConfigValidationError("compact registry and catalog are not bound")
         compact_content_hash = compact.get("content_sha256")
@@ -632,20 +648,10 @@ class ConfigManager:
             or not isinstance(pools, list)
         ):
             raise ConfigValidationError("catalog pool lists are invalid")
-        compact_keys = [
-            entry.get("key") if isinstance(entry, dict) else None
-            for entry in [*ordinary, *background]
-        ]
-        pool_keys = [
-            entry.get("key") if isinstance(entry, dict) else None for entry in pools
-        ]
-        if (
-            any(not isinstance(key, str) or not key for key in compact_keys)
-            or any(not isinstance(key, str) or not key for key in pool_keys)
-            or compact_keys != pool_keys
-            or len(pool_keys) != len(set(pool_keys))
-        ):
-            raise ConfigValidationError("pool key order does not match compact catalog")
+        try:
+            validate_pool_subset(pool, compact)
+        except ValueError as error:
+            raise ConfigValidationError(f"pool key order or category mismatch: {error}") from error
         if pool.get("pool_count") != len(pools):
             raise ConfigValidationError("pool catalog count does not match pools")
         pool_counts = pool.get("pool_counts")
@@ -655,10 +661,10 @@ class ConfigManager:
         ):
             raise ConfigValidationError("pool catalog total does not match pools")
         try:
-            from YKACompactCodec import load_catalog
+            from yka_c2.yka_c2_codec import load_catalog
             from YKAWechatImport import load_pool_catalog
 
-            load_catalog(compact, registry)
+            load_catalog(compact)
             load_pool_catalog(pool)
         except (ImportError, OSError, TypeError, ValueError) as error:
             raise ConfigValidationError(
@@ -732,120 +738,124 @@ class ConfigManager:
             _pool_catalog_json=_snapshot_json(document["pool_catalog"]),
         )
 
-    def _snapshot_from_path(
-        self,
-        path: Path,
-        *,
-        source: str,
-        enforce_expiry: bool,
-        enforce_future_time: bool = True,
-    ) -> ConfigSnapshot:
-        return self.validate_bytes(
-            _read_limited(path),
-            source=source,
-            enforce_expiry=enforce_expiry,
-            enforce_future_time=enforce_future_time,
-        )
+    def validate_pair(self, raw: bytes, dictionary_raw: bytes, *, source: str,
+                      enforce_expiry: bool = True) -> ConfigSnapshot:
+        config = self.validate_bytes(raw, source=source, enforce_expiry=enforce_expiry,
+                                     enforce_future_time=source != "builtin")
+        try:
+            dictionary = load_dictionary_bytes(dictionary_raw, _read_limited(self.trust_path))
+        except (ValueError, TypeError, KeyError, RecursionError) as error:
+            raise ConfigValidationError(f"invalid C2 dictionary: {error}") from error
+        if source != "builtin" and _parse_utc(dictionary.issued_at, "issued_at") > self._now() + FUTURE_CLOCK_TOLERANCE:
+            raise ConfigValidationError("dictionary issue time is in the future")
+        compact = config.compact_catalog
+        known = dictionary.catalogs.get(compact["catalog_id"])
+        if known != compact:
+            raise ConfigValidationError("configuration and dictionary catalog mismatch")
+        registry = config.compact_registry["catalogs"]
+        for key, digest in registry.items():
+            if (not re.fullmatch(r"[1-9][0-9]{0,4}", key)
+                    or dictionary.catalogs.get(int(key), {}).get("content_sha256") != digest or not digest):
+                raise ConfigValidationError("configuration registry and dictionary mismatch")
+        return replace(config, dictionary=dictionary)
+
+    def _read_state(self) -> dict:
+        try:
+            with self.state_path.open("rb") as f:
+                raw = f.read(MAX_STATE_BYTES + 1)
+            if len(raw) > MAX_STATE_BYTES:
+                return {}
+            state = _decode_json(raw)
+            if state.get("schema_version") != 2 or type(state.get("slot")) is not int or state["slot"] not in (0, 1):
+                return {}
+            if not all(type(state.get(k)) is int and state[k] > 0 for k in ("highest_config_version", "highest_dictionary_version")):
+                return {}
+            if not all(isinstance(state.get(k), str) and re.fullmatch("[0-9a-f]{64}", state[k])
+                       for k in ("config_sha256", "dictionary_sha256")):
+                return {}
+            return state
+        except (OSError, ConfigError, RecursionError):
+            return {}
+
+    def _paths(self, slot: int) -> tuple[Path, Path]:
+        root = self.config_root / f"pair-{slot}"
+        return root / "latest.json", root / "YKAC1Dictionary.json"
+
+    @property
+    def current_path(self) -> Path:
+        return self._paths(self._read_state().get("slot", 0))[0]
+
+    @property
+    def current_dictionary_path(self) -> Path:
+        return self._paths(self._read_state().get("slot", 0))[1]
+
+    @property
+    def previous_path(self) -> Path:
+        return self._paths(1 - self._read_state().get("slot", 0))[0]
+
+    @staticmethod
+    def _identity(config: bytes, dictionary: bytes) -> dict:
+        return {"config_sha256": hashlib.sha256(config).hexdigest(),
+                "dictionary_sha256": hashlib.sha256(dictionary).hexdigest()}
+
+    def _committed(self, state: dict, previous: bool = False):
+        # A slot is usable only when both files match the same committed generation.
+        target = state.get("previous") if previous else state
+        if not state or not isinstance(target, dict):
+            return None
+        paths = self._paths(state["slot"] ^ int(previous))
+        try:
+            raw, dictionary = map(_read_limited, paths)
+            if any(target.get(k) != v for k, v in self._identity(raw, dictionary).items()):
+                return None
+            pair = self.validate_pair(raw, dictionary, source="previous" if previous else "current")
+            return pair, raw, dictionary
+        except (ConfigError, RecursionError):
+            return None
+
+    def _builtin(self) -> ConfigSnapshot | None:
+        try:
+            return self.validate_pair(_read_limited(self.builtin_path), _read_limited(self.dictionary_path),
+                                      source="builtin", enforce_expiry=False)
+        except ConfigError as error:
+            self._log("builtin_pair_rejected", reason=str(error))
+            return None
 
     def load_snapshot(self) -> ConfigSnapshot | None:
-        candidates = (
-            (self.current_path, "current", True, True),
-            (self.previous_path, "previous", True, True),
-            (self.builtin_path, "builtin", False, False),
-        )
-        with self._lock:
-            for path, source, enforce_expiry, enforce_future_time in candidates:
-                if not path.is_file():
-                    continue
+        state = self._read_state()
+        builtin = self._builtin()
+        for previous in (False, True):
+            entry = self._committed(state, previous)
+            if not entry:
+                continue
+            pair = entry[0]
+            if builtin:
                 try:
-                    return self._snapshot_from_path(
-                        path,
-                        source=source,
-                        enforce_expiry=enforce_expiry,
-                        enforce_future_time=enforce_future_time,
-                    )
-                except ConfigError as error:
-                    self._log(
-                        "local_config_rejected",
-                        source=source,
-                        reason=str(error),
-                    )
-        return None
+                    self._check_upgrade(pair, builtin)
+                except ConfigRollbackError:
+                    continue
+            return pair
+        return builtin
 
-    def _load_state(self) -> tuple[int, str, str]:
-        try:
-            if self.state_path.stat().st_size > MAX_STATE_BYTES:
-                return 0, "", ""
-            with self.state_path.open("rb") as stream:
-                raw_state = stream.read(MAX_STATE_BYTES + 1)
-            if len(raw_state) > MAX_STATE_BYTES:
-                return 0, "", ""
-            state = json.loads(raw_state.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return 0, "", ""
-        if not isinstance(state, dict):
-            return 0, "", ""
-        version = state.get("highest_config_version")
-        bundle_hash = state.get("highest_bundle_sha256")
-        if type(version) is not int or version <= 0:
-            return 0, "", ""
-        if (
-            not isinstance(bundle_hash, str)
-            or re.fullmatch(r"[0-9A-Fa-f]{64}", bundle_hash) is None
+    @staticmethod
+    def _check_upgrade(new: ConfigSnapshot, old: ConfigSnapshot) -> None:
+        for name, a, b, same in (
+            ("configuration", new.config_version, old.config_version, new.bundle_sha256 == old.bundle_sha256),
+            ("dictionary", new.dictionary.dictionary_version, old.dictionary.dictionary_version,
+             new.dictionary == old.dictionary),
         ):
-            bundle_hash = ""
-        return (
-            version,
-            bundle_hash.upper(),
-            _valid_etag(state.get("remote_etag")),
-        )
-
-    def _write_state(self, snapshot: ConfigSnapshot, etag: str) -> None:
-        state = {
-            "schema_version": 1,
-            "highest_config_version": snapshot.config_version,
-            "highest_bundle_sha256": snapshot.bundle_sha256,
-            "accepted_at": now_iso(),
-            "config_id": snapshot.config_id,
-        }
-        verified_etag = _valid_etag(etag)
-        if verified_etag:
-            state["remote_etag"] = verified_etag
-        atomic_write_json(self.state_path, state)
-
-    def _known_snapshots(self) -> list[ConfigSnapshot]:
-        snapshots: list[ConfigSnapshot] = []
-        for path, source, enforce_future_time in (
-            (self.current_path, "current", True),
-            (self.previous_path, "previous", True),
-            (self.builtin_path, "builtin", False),
-        ):
-            if not path.is_file():
-                continue
-            try:
-                snapshots.append(
-                    self._snapshot_from_path(
-                        path,
-                        source=source,
-                        enforce_expiry=False,
-                        enforce_future_time=enforce_future_time,
-                    )
-                )
-            except ConfigError:
-                continue
-        return snapshots
+            if a < b:
+                raise ConfigRollbackError(f"{name} rollback {a} < {b}")
+            if a == b and not same:
+                raise ConfigRollbackError(f"same {name} version has different signed content")
+        for key, catalog in old.dictionary.catalogs.items():
+            if new.dictionary.catalogs.get(key) != catalog:
+                raise ConfigRollbackError("immutable historical C2 catalog removed or changed")
 
     def _conditional_etag(self) -> str:
-        with self._lock:
-            state_version, state_hash, state_etag = self._load_state()
-            if not state_hash or not state_etag:
-                return ""
-            if any(
-                snapshot.config_version == state_version
-                and snapshot.bundle_sha256 == state_hash
-                for snapshot in self._known_snapshots()
-            ):
-                return state_etag
+        state = self._read_state()
+        if self._committed(state) and state.get("url") == self.remote_url:
+            return _valid_etag(state.get("remote_etag"))
         return ""
 
     @staticmethod
@@ -866,167 +876,132 @@ class ConfigManager:
             except OSError:
                 pass
 
-    def activate_bytes(self, raw: bytes, *, etag: str = "") -> str:
-        candidate = self.validate_bytes(
-            raw,
-            source="remote",
-            enforce_expiry=True,
-        )
-        persisted_raw = _snapshot_json(_decode_json(raw)).encode("utf-8") + b"\n"
-        with self._lock:
-            known = self._known_snapshots()
-            state_version, state_hash, _state_etag = self._load_state()
-            high_version = max(
-                [state_version, *(snapshot.config_version for snapshot in known)],
-                default=0,
-            )
-            known_hashes = {
-                snapshot.bundle_sha256
-                for snapshot in known
-                if snapshot.config_version == high_version
-            }
-            if state_version == high_version and state_hash:
-                known_hashes.add(state_hash)
-            if candidate.config_version < high_version:
-                raise ConfigRollbackError(
-                    f"configuration rollback {candidate.config_version} < {high_version}"
-                )
-            if candidate.config_version == high_version:
-                if candidate.bundle_sha256 in known_hashes:
-                    self._write_state(candidate, etag)
-                    return "current"
-                raise ConfigRollbackError(
-                    "same configuration version has different signed content"
-                )
+    @contextmanager
+    def _writer(self):
+        # Two running Windows instances must never stage into the same inactive slot.
+        self.config_root.mkdir(parents=True, exist_ok=True)
+        with self._lock, (self.config_root / "pair.lock").open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            yield  # Closing the descriptor releases the byte-range lock, including on error.
 
-            old_current: bytes | None = None
-            if self.current_path.is_file():
-                try:
-                    old_current = _read_limited(self.current_path)
-                    self.validate_bytes(
-                        old_current,
-                        source="current",
-                        enforce_expiry=False,
-                    )
-                except ConfigError:
-                    old_current = None
+    def activate_bytes(self, raw: bytes, *, dictionary_raw: bytes, etag: str = "",
+                       dictionary_etag: str = "") -> str:
+        candidate = self.validate_pair(raw, dictionary_raw, source="remote")
+        dictionary = candidate.dictionary
+        identity = self._identity(raw, dictionary_raw)
+        with self._writer():
+            state = self._read_state()
+            entry = self._committed(state)
+            builtin = self._builtin()
+            if builtin:
+                self._check_upgrade(candidate, builtin)
+            if entry:
+                self._check_upgrade(candidate, entry[0])
+            elif state:
+                retained = self._committed(state, True)
+                if retained:
+                    self._check_upgrade(candidate, retained[0])
+            if state:
+                for kind, version in (("config", candidate.config_version),
+                                      ("dictionary", dictionary.dictionary_version)):
+                    floor = state[f"highest_{kind}_version"]
+                    if version < floor:
+                        raise ConfigRollbackError(f"{kind} rollback {version} < {floor}")
+                    if version == floor and state[kind + "_sha256"] != identity[kind + "_sha256"]:
+                        raise ConfigRollbackError(f"same {kind} version has different signed content")
+                retained_catalogs = state.get("catalogs")
+                if not isinstance(retained_catalogs, dict) or any(
+                    dictionary.catalogs.get(int(k), {}).get("content_sha256") != v
+                    for k, v in retained_catalogs.items()
+                ):
+                    raise ConfigRollbackError("historical C2 catalog changed or missing")
+            old = entry[0] if entry else builtin
+            unchanged = bool(old and old.bundle_sha256 == candidate.bundle_sha256
+                             and old.dictionary == dictionary)
+            if entry and unchanged:
+                slot = state["slot"]
+                previous = state.get("previous")
+            else:
+                # When current is damaged, preserve the known-good previous slot.
+                slot = 1 - state["slot"] if entry else state.get("slot", 0)
+                previous = (self._identity(entry[1], entry[2]) if entry else state.get("previous"))
+                config_path, dict_path = self._paths(slot)
+                self._atomic_write_bytes(config_path, raw)
+                self._atomic_write_bytes(dict_path, dictionary_raw)
+                if _read_limited(config_path) != raw or _read_limited(dict_path) != dictionary_raw:
+                    raise ConfigValidationError("staged configuration/dictionary changed")
+            manifest = dict(identity, schema_version=2, slot=slot, previous=previous,
+                            highest_config_version=candidate.config_version,
+                            highest_dictionary_version=dictionary.dictionary_version,
+                            catalogs={str(k): v["content_sha256"] for k, v in dictionary.catalogs.items()},
+                            url=self.remote_url, dictionary_url=self.dictionary_url,
+                            remote_etag=_valid_etag(etag), dictionary_etag=_valid_etag(dictionary_etag),
+                            accepted_at=now_iso())
+            # The sole commit point. A crash before replacement cannot expose a partial update.
+            atomic_write_json(self.state_path, manifest)
+        return "current" if unchanged else "activated"
 
-            staging_path = self.config_root / ".candidate.json"
-            self._atomic_write_bytes(staging_path, persisted_raw)
-            try:
-                staged = self._snapshot_from_path(
-                    staging_path,
-                    source="remote",
-                    enforce_expiry=True,
-                )
-                if staged.bundle_sha256 != candidate.bundle_sha256:
-                    raise ConfigValidationError("staged configuration changed")
-                if old_current is not None:
-                    self._atomic_write_bytes(self.previous_path, old_current)
-                os.replace(staging_path, self.current_path)
-                try:
-                    activated = self._snapshot_from_path(
-                        self.current_path,
-                        source="current",
-                        enforce_expiry=True,
-                    )
-                except ConfigError:
-                    if old_current is not None:
-                        self._atomic_write_bytes(self.current_path, old_current)
-                    else:
-                        try:
-                            self.current_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    raise
-                if activated.bundle_sha256 != candidate.bundle_sha256:
-                    if old_current is not None:
-                        self._atomic_write_bytes(self.current_path, old_current)
-                    else:
-                        try:
-                            self.current_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    raise ConfigValidationError("activated configuration changed")
-                self._write_state(activated, etag)
-            finally:
-                try:
-                    staging_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        self._log(
-            "remote_config_activated",
-            config_id=candidate.config_id,
-            config_version=candidate.config_version,
-            bundle_sha256=candidate.bundle_sha256,
-        )
-        return "activated"
+    def _request(self, url: str, tag: str, existing: bytes | None):
+        response = self._fetcher(url) if self._fetcher else _default_fetch(url, tag)
+        if isinstance(response, bytes):
+            response = FetchResult(body=response)
+        if not isinstance(response, FetchResult):
+            raise ConfigValidationError("invalid update response")
+        if response.not_modified:
+            if not tag or response.etag != tag or existing is None or response.body is not None:
+                raise ConfigValidationError("HTTP 304 has no committed ETag basis")
+            return existing, tag, True
+        if response.body is None:
+            raise ConfigValidationError("empty update response")
+        return response.body, _valid_etag(response.etag), False
 
     def check_for_updates(self) -> str:
         if not self.remote_url:
             return "disabled"
         try:
-            state_etag = self._conditional_etag()
-            fetched = (
-                self._fetcher(self.remote_url)
-                if self._fetcher is not None
-                else _default_fetch(self.remote_url, state_etag)
-            )
-            if isinstance(fetched, bytes):
-                response = FetchResult(body=fetched)
-            elif isinstance(fetched, FetchResult):
-                response = fetched
-            else:
-                raise ConfigValidationError(
-                    "configuration fetcher returned an invalid result"
-                )
-            if response.not_modified:
-                if (
-                    response.body is not None
-                    or not state_etag
-                    or _valid_etag(response.etag) != state_etag
-                ):
-                    raise ConfigValidationError(
-                        "not-modified response has no verified ETag basis"
-                    )
-                self._log("remote_config_check_complete", result="unchanged")
-                return "unchanged"
-            if response.body is None:
-                raise ConfigValidationError(
-                    "configuration response has no body"
-                )
-            result = self.activate_bytes(response.body, etag=response.etag)
-        except Exception as error:
-            self._log(
-                "remote_config_check_failed",
-                reason=f"{type(error).__name__}: {error}",
-            )
-            return "failed"
-        self._log("remote_config_check_complete", result=result)
+            state = self._read_state()
+            entry = self._committed(state)
+            if not entry or state.get("url") != self.remote_url or state.get("dictionary_url") != self.dictionary_url:
+                state = {}
+                entry = None
+            config, tag, same_config = self._request(
+                self.remote_url, _valid_etag(state.get("remote_etag")), entry[1] if entry else None)
+            dictionary, dtag, same_dict = self._request(
+                self.dictionary_url, _valid_etag(state.get("dictionary_etag")), entry[2] if entry else None)
+            result = self.activate_bytes(config, dictionary_raw=dictionary, etag=tag, dictionary_etag=dtag)
+            if same_config and same_dict:
+                result = "unchanged"
+            self.last_error = ""
+        except (OSError, ValueError, RecursionError, HTTPException) as error:
+            self.last_error = str(error) if isinstance(error, ConfigError) else type(error).__name__
+            self._log("remote_pair_check_failed", reason=self.last_error)
+            result = "failed"
+        self.last_result = result
         return result
 
-    def start_background_check(self) -> threading.Thread | None:
+    def start_background_check(self, *, if_due: bool = False, callback=None) -> threading.Thread | None:
         if not self.remote_url:
             return None
         with self._background_lock:
-            if (
-                self._background_thread is not None
-                and self._background_thread.is_alive()
-            ):
+            if self._background_thread is not None and self._background_thread.is_alive():
                 return self._background_thread
+            now = time.monotonic()
+            if if_due and self._last_check is not None and now - self._last_check < 600:
+                return None
+            self._last_check = now
 
             def runner() -> None:
                 try:
-                    self.check_for_updates()
+                    result = self.check_for_updates()
+                    if callback:
+                        callback(result, self.load_snapshot())
                 finally:
                     with self._background_lock:
                         self._background_thread = None
 
-            thread = threading.Thread(
-                target=runner,
-                name="yka-config-update",
-                daemon=True,
-            )
+            thread = threading.Thread(target=runner, name="yka-config-update", daemon=True)
             self._background_thread = thread
             thread.start()
             return thread

@@ -6,14 +6,14 @@ YSLZMKouWardrobeAutoAnalyzer 的 Windows 单文件发行版包含以下第三方
 
 ## 参考来源与衍生文件
 
-电脑版 Ver1.2 rc1 使用 YKAPhone Ver1.8-beta2 的 C2 Python 参考实现、规范、测试向量与签名内容。PC 实现增加了本地包导入、坐标宽度恢复和格式声明检查。保留各自原始版权和许可声明。
+电脑版 Ver1.2 rc2 使用 YKAPhone Ver1.8-beta2 的 C2 Python 参考实现、规范、测试向量与签名内容。PC 实现增加了本地包导入、坐标宽度恢复和格式声明检查。保留各自原始版权和许可声明。
 
 `yka_c2/` 中的编解码器源自 [YKAPhone 的 C2 参考实现](https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzerPhone/tree/03e8f4cad8fde4f5e4e73756a19559a9fff26cf0/reference)。该项目的 [许可范围说明](https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzerPhone/blob/03e8f4cad8fde4f5e4e73756a19559a9fff26cf0/LICENSE_SCOPE.md) 将未另行标注许可的新增 YKA 专用解析与兼容代码列为 AGPL-3.0-only。完整许可文本见本发行包的 [LICENSE](LICENSE)。
 
-PC 端 ver1.3-rc4 兼容实现参考本机只读
+早期 PC 端的 ver1.3-rc4 兼容实现参考本机只读
 `YKAPhone-ver1.2-Einmütigkeit` 中的 YKAPhone 实现、协议说明及静态字典。
 该目录中的 Android app 未被本项目修改、重新打包或
-随 PC 发行包发布；PC 包仅包含为兼容实现所需的独立协议/字典文件。参考项目的
+随 PC 发行包发布。当时的 PC 发行包仅包含兼容实现所用的独立协议和字典文件。参考项目的
 原始版权与许可证仍以其目录内声明为准，不能因本项目 AGPL-3.0-only 声明而重新授权。
 
 | 组件 | 用途 | 许可证 | 项目地址 |

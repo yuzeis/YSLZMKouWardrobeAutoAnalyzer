@@ -7,8 +7,7 @@ from unittest import mock
 
 import YKAApp
 from YKAExport import (
-    QR_KIND_C1_BASE64,
-    QR_KIND_COMPRESSED_JSON,
+    QR_KIND_C2_BASE64,
     QRCapacityError,
     QRMetadata,
 )
@@ -108,10 +107,10 @@ def test_start_capture_freezes_signed_config_snapshot() -> None:
 
 def test_release_metadata_is_finalized() -> None:
     assert APP_NAME == "YSLZMKouWardrobeAutoAnalyzer"
-    assert APP_VERSION == "Ver1.2 rc1"
+    assert APP_VERSION == "Ver1.2 rc2"
     assert APP_CODENAME == "Glücksblätterteig"
     assert APP_TITLE == (
-        "YSLZMKouWardrobeAutoAnalyzer Ver1.2 rc1 - Glücksblätterteig"
+        "YSLZMKouWardrobeAutoAnalyzer Ver1.2 rc2 - Glücksblätterteig"
     )
     assert SOURCE_REPOSITORY_URL == "https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer"
 
@@ -148,15 +147,11 @@ def test_report_persistence_smoke_covers_cleanup() -> None:
     }
 
 
-def test_qr_capacity_feedback_guides_to_compact_transports() -> None:
+def test_qr_capacity_feedback_guides_to_c2_text() -> None:
     error = QRCapacityError("二维码容量不足")
-    assert YKAApp.qr_error_text(QR_KIND_COMPRESSED_JSON, error) == (
-        "二维码容量不足；请切换 C2 Base64"
-    )
-    assert YKAApp.qr_error_text(QR_KIND_C1_BASE64, error) == "二维码容量不足"
-
+    assert YKAApp.qr_error_text(error) == "二维码容量不足，请复制或保存 C2 文本"
     metadata = QRMetadata(
-        kind=QR_KIND_COMPRESSED_JSON,
+        kind=QR_KIND_C2_BASE64,
         version=23,
         error_correction="L",
         pixels=936,
@@ -167,7 +162,7 @@ def test_qr_capacity_feedback_guides_to_compact_transports() -> None:
         utf8_bytes=1000,
         high_density=True,
     )
-    message = YKAApp.qr_metadata_text(QR_KIND_COMPRESSED_JSON, metadata)
+    message = YKAApp.qr_metadata_text(metadata)
     assert "高密度" in message
     assert "C2 Base64" in message
 
@@ -277,13 +272,11 @@ def test_persist_wechat_export_then_cleans_capture(tmp_path) -> None:
         "persistence": {"state": "final", "path": "report.json"},
     }
     artifacts = YKAApp.ImportArtifacts(
-        catalog_id="catalog",
-        codec_id=4,
+        catalog_id=7,
+        codec_id=1,
         target_width=261,
-        raw_json="[]",
-        compressed_json="J1:test",
-        c1_base64="C1B64:test",
-        c1_base4096="C1B4096:test",
+        raw_json='[["a",1,0]]',
+        c2_base64="example",
     )
     export_path = tmp_path / "session" / "wechat-export.json"
     cleanup = {"removed_file_count": 2}
@@ -297,8 +290,8 @@ def test_persist_wechat_export_then_cleans_capture(tmp_path) -> None:
     assert result == (export_path, cleanup)
     payload = persist.call_args.args[1]
     assert payload["report_generated_at"] == app._current_report["generated_at"]
-    assert payload["transports"]["raw_json"] == "[]"
-    assert payload["transports"]["c1_base4096"] == "C1B4096:test"
+    assert payload["transports"] == {"raw_json": '[["a",1,0]]', "c2_base64": "example"}
+    assert payload["c2_format_version"] == 1
     clean.assert_called_once_with(app._active_session)
 
 
@@ -362,7 +355,7 @@ def test_raw_import_remains_available_when_compact_generation_fails(
 
     def fail_compact(*_args, **_kwargs):
         events.append("compact_failed")
-        raise YKAApp.ArtifactError("compact failure")
+        raise ValueError("compact failure")
 
     app._persist_raw_wechat_export = mock.Mock(side_effect=persist_raw)
     with mock.patch.object(
@@ -432,7 +425,7 @@ def test_automatic_export_metadata_uses_frozen_compatibility_mode(
     ) as generate, mock.patch.object(
         YKAApp, "persist_wechat_export", return_value=export_path
     ) as persist, mock.patch.object(
-        YKAApp, "build_import_artifacts", side_effect=YKAApp.ArtifactError("stop")
+        YKAApp, "build_import_artifacts", side_effect=ValueError("stop")
     ), mock.patch.object(
         YKAApp,
         "cleanup_session_capture_files",
@@ -1034,3 +1027,42 @@ def test_closing_is_blocked_while_start_or_analysis_task_is_busy() -> None:
     notice.assert_called_once()
     stop.assert_not_called()
     assert not root.destroyed
+
+
+def test_music_only_starts_in_the_main_window_and_closes_on_exit() -> None:
+    root = mock.Mock()
+    app = mock.Mock()
+    order = mock.Mock()
+    order.attach_mock(root.deiconify, "show")
+    order.attach_mock(app._apply_music, "music")
+    order.attach_mock(root.mainloop, "run")
+    order.attach_mock(app.music.close, "close")
+    with mock.patch.object(YKAApp.sys, "argv", ["YKAApp.py"]), mock.patch.object(
+        YKAApp, "ensure_admin_or_restart", return_value=False
+    ), mock.patch.object(YKAApp.tk, "Tk", return_value=root), mock.patch.object(
+        YKAApp.ui_theme, "Theme"
+    ), mock.patch.object(YKAApp, "show_startup_notices", return_value=True), mock.patch.object(
+        YKAApp, "ReporterApp", return_value=app
+    ):
+        assert YKAApp.main() == 0
+    assert order.mock_calls == [mock.call.show(), mock.call.music(), mock.call.run(), mock.call.close()]
+
+
+def test_music_toggle_does_not_change_completion_sound() -> None:
+    app = object.__new__(ReporterApp)
+    app.music = mock.Mock()
+    app.bgm = mock.Mock()
+    app.music_status = mock.Mock()
+    app.bgm_volume = 5
+    with mock.patch.object(YKAApp, "save_settings") as save:
+        app.bgm.get.return_value = False
+        app._set_preference("bgm", False)
+        app.music.close.assert_called_once()
+        app.music.play.assert_not_called()
+        app.bgm.get.return_value = True
+        app._set_preference("bgm", True)
+        app._set_preference("bgm_volume", 50)
+    assert app.music.play.call_args_list == [mock.call(5), mock.call(50)]
+    assert save.call_args_list == [
+        mock.call({"bgm": False}), mock.call({"bgm": True}), mock.call({"bgm_volume": 50})
+    ]

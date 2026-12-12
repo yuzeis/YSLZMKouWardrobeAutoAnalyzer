@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 0, 3),
-    prodvers=(1, 2, 0, 3),
+    filevers=(1, 2, 0, 4),
+    prodvers=(1, 2, 0, 4),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'yuzeis'),
           StringStruct('FileDescription', 'YSLZMKouWardrobeAutoAnalyzer'),
-          StringStruct('FileVersion', 'Ver1.2 rc1'),
+          StringStruct('FileVersion', 'Ver1.2 rc2'),
           StringStruct('InternalName', 'YSLZMKouWardrobeAutoAnalyzer'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 yuzeis'),
-          StringStruct('OriginalFilename', 'YSLZMKouWardrobeAutoAnalyzer-Ver1.2-rc1-windows-x64.exe'),
+          StringStruct('OriginalFilename', 'YKA-Ver1.2-rc2-Glücksblätterteig.exe'),
           StringStruct('ProductName', 'YSLZMKouWardrobeAutoAnalyzer'),
-          StringStruct('ProductVersion', 'Ver1.2 rc1'),
+          StringStruct('ProductVersion', 'Ver1.2 rc2'),
           StringStruct('Comments', 'Codename: Glücksblätterteig')
         ]
       )

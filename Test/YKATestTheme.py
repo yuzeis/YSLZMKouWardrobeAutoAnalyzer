@@ -47,10 +47,8 @@ wire = header + payload
 
 
 def test_bundled_protocol_uses_supported_markdown_blocks() -> None:
-    spec_path = Path(__file__).resolve().parents[1] / "Docs" / "YKAProtocolSpec.md"
+    spec_path = Path(__file__).resolve().parents[1] / "Docs" / "C2-WIRE-SPEC.md"
     blocks = parse_markdown_blocks(spec_path.read_text(encoding="utf-8"))
-    kinds = {block.kind for block in blocks}
-    assert {"heading", "paragraph", "list_item", "table", "code", "rule"} <= kinds
-    assert sum(block.kind == "heading" for block in blocks) >= 40
-    assert sum(block.kind == "table" for block in blocks) >= 3
-    assert sum(block.kind == "code" for block in blocks) >= 20
+    assert blocks[0].kind == "heading" and "C2" in blocks[0].text
+    assert {"heading", "paragraph", "table", "code"} <= {block.kind for block in blocks}
+    assert any(block.kind == "table" and "format_version" in str(block.rows) for block in blocks)

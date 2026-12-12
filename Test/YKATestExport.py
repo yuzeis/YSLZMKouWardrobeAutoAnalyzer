@@ -9,17 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from YKACompactCodec import decode_j1, encode_j1
 from YKAConfigManager import ConfigManager, ConfigSnapshot
-from YKAExport import (
-    QR_KIND_C1_BASE4096,
-    QR_KIND_C1_BASE64,
-    QR_KIND_C2_BASE64,
-    QR_KIND_COMPRESSED_JSON,
-    ImportArtifacts,
-    build_import_artifacts,
-    read_import,
-)
+from YKAExport import build_import_artifacts, read_import
 from yka_c2 import decode_c2
 from yka_c2.yka_c2 import wire_header
 
@@ -30,7 +21,8 @@ SAMPLES = json.loads((VECTORS / "vectors.json").read_bytes())["samples"]
 F1_SAMPLE = next(sample for sample in SAMPLES if sample["format_version"] == 1)
 F2_SAMPLE = next(sample for sample in SAMPLES if sample["id"] == "EX7")
 
-# Catalog 103 all-zero golden wire from YKATestC1Codec4.py.
+# Bare legacy codes from the RC1 codec fixtures.
+J1_TEXT = "J1:11:9C87320B:-SH++AOWAHD6ZB6B$H00"
 C1_BASE64 = "AAABAwT90xOYEP/8gA=="
 C1_BASE4096 = "\u4e00\u4e01\u4e30\u52fd\u5b31\u5198\u4f0f\u5dfc\u5608\u4e00"
 
@@ -41,11 +33,6 @@ def _canonical(rows: list) -> str:
 
 def _sample_json(sample: dict) -> str:
     return (VECTORS / sample["rows_file"]).read_text(encoding="utf-8")
-
-
-def _assert_json_and_j1(artifacts: ImportArtifacts, expected: str) -> None:
-    assert artifacts.raw_json == expected
-    assert decode_j1(artifacts.qr_payload(QR_KIND_COMPRESSED_JSON)) == expected
 
 
 def _write_history(tmp_path: Path, raw: str, **transports: str) -> str:
@@ -75,24 +62,14 @@ def current_rows(snapshot: ConfigSnapshot) -> list:
     return [frozen_rows[pool["key"]] for pool in snapshot.pool_catalog["pools"]]
 
 
-@pytest.fixture
-def c1_json() -> str:
-    catalog_path = DATA / "legacy" / "YKACompactCatalog.json"
-    catalog = json.loads(catalog_path.read_bytes())
-    ordinary = [[pool["key"], 0, 0] for pool in catalog["ordinary"]]
-    backgrounds = [[pool["key"], 0] for pool in catalog["background"]]
-    return _canonical(ordinary + backgrounds)
-
-
 def test_signed_current_export_projects_368_to_367(snapshot: ConfigSnapshot, current_rows: list) -> None:
     raw = _canonical(current_rows)
     artifacts = build_import_artifacts(raw, snapshot=snapshot, target_width=261)
-    _assert_json_and_j1(artifacts, raw)
+    assert artifacts.raw_json == raw
     assert len(current_rows) == 368
     assert artifacts.target_width == 261
-    assert artifacts.qr_kinds() == (QR_KIND_C2_BASE64, QR_KIND_COMPRESSED_JSON)
-    assert set(artifacts.transports()) == {"raw_json", "compressed_json", "c2_base64"}
-    compact = artifacts.qr_payload(QR_KIND_C2_BASE64)
+    compact = artifacts.c2_base64
+    assert artifacts.transports() == {"raw_json": raw, "c2_base64": compact}
     assert wire_header(base64.b64decode(compact, validate=True)) == (1, 7)
     assert (artifacts.codec_id, artifacts.catalog_id) == (1, 7)
     assert snapshot.dictionary is not None
@@ -101,44 +78,22 @@ def test_signed_current_export_projects_368_to_367(snapshot: ConfigSnapshot, cur
     assert len(json.loads(projected)) == 367
     assert not artifacts.warning
 
-    for text in ("\ufeff" + json.dumps(current_rows, indent=2), artifacts.compressed_json + "\n"):
-        reopened = read_import(text, snapshot)
-        _assert_json_and_j1(reopened, raw)
-        assert reopened.c2_base64 == compact
+    reopened = read_import("\ufeff" + json.dumps(current_rows, indent=2) + "\n", snapshot)
+    assert reopened.transports() == {"raw_json": raw, "c2_base64": compact}
 
 
 @pytest.mark.parametrize("sample", (F1_SAMPLE, F2_SAMPLE), ids=("F1", "F2"))
 def test_frozen_c2_import_retains_original_wire(snapshot: ConfigSnapshot, sample: dict) -> None:
     original = sample["wire_base64"]
     artifacts = read_import(original, snapshot)
-    _assert_json_and_j1(artifacts, _sample_json(sample))
-    assert artifacts.qr_payload(QR_KIND_C2_BASE64) == original
+    assert artifacts.transports() == {"raw_json": _sample_json(sample), "c2_base64": original}
     assert (artifacts.codec_id, artifacts.catalog_id) == (sample["format_version"], sample["catalog_id"])
 
 
-@pytest.mark.parametrize("source", (C1_BASE64, C1_BASE4096), ids=("Base64", "Base4096"))
-def test_legacy_c1_import_recovers_both_transports(source: str, c1_json: str) -> None:
-    artifacts = read_import(source, None)
-    _assert_json_and_j1(artifacts, c1_json)
-    assert artifacts.qr_payload(QR_KIND_C1_BASE64) == C1_BASE64
-    assert artifacts.qr_payload(QR_KIND_C1_BASE4096) == C1_BASE4096
-    assert (artifacts.codec_id, artifacts.catalog_id) == (4, "00000103")
-    assert not artifacts.c2_base64
-    assert set(artifacts.transports()) == {"raw_json", "compressed_json", "c1_base64", "c1_base4096"}
-
-
-def test_signed_legacy_catalog_and_saved_codes_share_the_same_result(c1_json: str) -> None:
-    from YKAExport import LEGACY, build_c1_artifacts
-
-    result = build_c1_artifacts(
-        c1_json, target_width=261,
-        catalog_path=LEGACY / "YKACompactCatalog.json",
-        registry_path=LEGACY / "YKACompactRegistry.json",
-        dictionary_path=LEGACY / "YKAC1Dictionary.json",
-        trust_path=LEGACY / "YKAConfigTrust.json",
-    )
-    assert result == read_import(C1_BASE64, None)
-    assert result == build_import_artifacts(c1_json, snapshot=None, target_width=261, legacy=True)
+@pytest.mark.parametrize("source", (C1_BASE64, C1_BASE4096, J1_TEXT), ids=("C1-Base64", "C1-Base4096", "J1"))
+def test_read_import_rejects_bare_retired_formats(snapshot: ConfigSnapshot, source: str) -> None:
+    with pytest.raises(ValueError):
+        read_import(source, snapshot)
 
 
 def test_history_preserves_saved_c2_and_full_json(
@@ -148,21 +103,26 @@ def test_history_preserves_saved_c2_and_full_json(
     original = F2_SAMPLE["wire_base64"]
     history = _write_history(tmp_path, expected, c2_base64=original)
     artifacts = read_import(history, snapshot, width=300)
-    _assert_json_and_j1(artifacts, expected)
+    assert artifacts.transports() == {"raw_json": expected, "c2_base64": original}
     assert artifacts.target_width == 261
-    assert artifacts.c2_base64 == original
     assert artifacts.codec_id == 2
 
 
-def test_history_preserves_saved_c1(tmp_path: Path, c1_json: str) -> None:
-    history = _write_history(tmp_path, c1_json, c1_base64=C1_BASE64, c1_base4096=C1_BASE4096)
-    artifacts = read_import(history, None)
-    _assert_json_and_j1(artifacts, c1_json)
-    assert (artifacts.c1_base64, artifacts.c1_base4096) == (C1_BASE64, C1_BASE4096)
+def test_history_restores_only_raw_json_from_retired_formats(
+    tmp_path: Path, snapshot: ConfigSnapshot, current_rows: list,
+) -> None:
+    raw = _canonical(current_rows)
+    history = _write_history(
+        tmp_path, raw, compressed_json=J1_TEXT, c1_base64=C1_BASE64, c1_base4096=C1_BASE4096,
+    )
+    artifacts = read_import(history, snapshot, width=300)
+    assert artifacts.target_width == 261
+    assert artifacts.transports() == {"raw_json": raw}
+    assert not artifacts.c2_base64
 
 
-@pytest.mark.parametrize("damage", ("checksum", "mismatched-raw", "not-compact"))
-def test_history_rejects_invalid_saved_compact(
+@pytest.mark.parametrize("damage", ("checksum", "mismatched-raw", "not-c2"))
+def test_history_rejects_invalid_saved_c2(
     snapshot: ConfigSnapshot, tmp_path: Path, damage: str,
 ) -> None:
     raw = _sample_json(F2_SAMPLE)
@@ -178,23 +138,22 @@ def test_history_rejects_invalid_saved_compact(
         raw = _canonical(rows)
         error = "不一致"
     else:
-        code = encode_j1(raw)
-        error = "紧凑码无效"
+        code = C1_BASE64
+        error = None
 
     with pytest.raises(ValueError, match=error):
         read_import(_write_history(tmp_path, raw, c2_base64=code), snapshot)
 
 
-def test_no_dictionary_retains_valid_json_and_j1() -> None:
+def test_no_dictionary_retains_only_valid_json() -> None:
     raw = '[["测试卡池",7,0]]'
     generated = build_import_artifacts(raw, snapshot=None, target_width=261)
-    for artifacts in (generated, read_import(raw, None), read_import(encode_j1(raw), None)):
-        _assert_json_and_j1(artifacts, raw)
-        assert artifacts.qr_kinds() == (QR_KIND_COMPRESSED_JSON,)
+    for artifacts in (generated, read_import(raw, None)):
+        assert artifacts.transports() == {"raw_json": raw}
         assert artifacts.warning
 
 
-@pytest.mark.parametrize("bad_input", ("[]", "[", "{}", '[["a",true,0]]', "J1:bad", "invalid!"))
+@pytest.mark.parametrize("bad_input", ("[]", "[", "{}", '[["a",true,0]]', "invalid!"))
 def test_invalid_input_does_not_return_artifacts(bad_input: str) -> None:
     with pytest.raises(ValueError):
         read_import(bad_input, None)
@@ -217,15 +176,13 @@ def test_c2_width_override_preserves_the_catalog_slot(snapshot: ConfigSnapshot, 
     raw = _canonical(rows)
 
     wide = build_import_artifacts(raw, snapshot=snapshot, target_width=522)
-    _assert_json_and_j1(wide, raw)
+    assert wide.raw_json == raw
     assert wide.target_width == 522
-    code = wide.qr_payload(QR_KIND_C2_BASE64)
+    code = wide.c2_base64
     reopened = read_import(code, snapshot)
     assert reopened.target_width == 522 and reopened.codec_id == version
-    _assert_json_and_j1(reopened, raw)
-    assert reopened.c2_base64 == code
+    assert reopened.transports() == {"raw_json": raw, "c2_base64": code}
 
     wrong_width = build_import_artifacts(raw, snapshot=snapshot, target_width=261)
-    _assert_json_and_j1(wrong_width, raw)
-    assert wrong_width.qr_kinds() == (QR_KIND_COMPRESSED_JSON,)
+    assert wrong_width.transports() == {"raw_json": raw}
     assert wrong_width.warning

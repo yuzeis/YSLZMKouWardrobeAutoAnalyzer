@@ -136,10 +136,17 @@ def _decode_base64(text: str) -> bytes:
     return wire
 
 
+def decode_c2_details(text: str, dictionary: C2Dictionary) -> tuple[str, int, int, int]:
+    """Return the decoded rows, target width, wire version and catalog ID."""
+    wire = _decode_base64(text)
+    version, catalog_id = codec.wire_header(wire)
+    raw, width = codec.decode_with_width(wire, dictionary.catalog_for_wire(wire))
+    return raw, width, version, catalog_id
+
+
 def decode_c2(text: str, dictionary: C2Dictionary) -> str:
     """Decode canonical C2 Base64 using the catalog identified by the wire."""
-    wire = _decode_base64(text)
-    return codec.decode(wire, dictionary.catalog_for_wire(wire))
+    return decode_c2_details(text, dictionary)[0]
 
 
 def validate_c2_base64(text: str) -> None:
@@ -151,6 +158,7 @@ __all__ = [
     "C2Dictionary",
     "build_c2",
     "decode_c2",
+    "decode_c2_details",
     "load_dictionary_bytes",
     "project_rows",
     "validate_c2_base64",

@@ -5,7 +5,7 @@ from PyInstaller.utils.hooks import collect_data_files
 
 
 project_root = Path(SPECPATH).parent
-product_name = "YSLZMKouWardrobeAutoAnalyzer-Ver1.2-rc1-windows-x64"
+product_name = "YKA-Ver1.2-rc2-Glücksblätterteig"
 resource_names = (
     "YKAConfigBuiltin.json",
     "YKAConfigTrust.json",
@@ -26,10 +26,7 @@ if missing_resources:
 datas = collect_data_files("scapy", includes=["VERSION"])
 datas += [(str(path), "DatAnDict") for path in resource_files]
 datas += [
-    (str(project_root / "DatAnDict" / "legacy" / name), "DatAnDict/legacy")
-    for name in ("YKAC1Dictionary.json", "YKAConfigTrust.json", "YKACompactCatalog.json")
-]
-datas += [
+    (str(project_root / "BGM.mp3"), "."),
     (str(project_root / "Docs"), "Docs"),
     (str(project_root / "LICENSE"), "."),
     (str(project_root / "CHANGELOG.md"), "."),

@@ -1,7 +1,7 @@
 # Life Makeover SEA Analyzer
 
-This build adds support for the SEA `data.png` catalog container while
-preserving the existing Compact/MPPC protocol implementation.
+The analyzer supports the SEA `data.png` catalog container and exports SEA
+reports as raw JSON.
 
 ## Verified SEA catalog
 
@@ -16,7 +16,7 @@ the English pair. CN parsing remains the first path, so the existing behavior is
 unchanged for the original package layout.
 
 SEA reports are bound to their exact catalog SHA-256 and fashion count before a
-WeChat import is generated. Existing pool mappings were cross-checked against
+raw JSON export is generated. Existing pool mappings were cross-checked against
 2,040 referenced fashion IDs and 201 suite memberships. Incomplete streams and
 ambiguous draw snapshots continue to fail closed.
 

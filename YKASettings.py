@@ -1,8 +1,10 @@
-"""Desktop preferences, local diagnostics, and completion sound."""
+"""Desktop preferences, local diagnostics, and audio."""
 
 from __future__ import annotations
 
+import ctypes
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,10 +14,13 @@ from YKACore import DATA_ROOT, atomic_write_json, read_json
 
 SETTINGS_PATH = DATA_ROOT / "settings.json"
 SETTINGS_SCHEMA_VERSION = 1
+BGM_VOLUMES = (5, 10, 20, 50, 75, 100)
 _DEFAULT_SETTINGS = {
     "compatibility_mode": True,
     "auto_update": True,
     "sound": True,
+    "bgm": True,
+    "bgm_volume": 5,
     "language": "system",
 }
 _LANGUAGES = ("system", "zh", "en")
@@ -36,6 +41,8 @@ def _load_document(path: Path) -> dict[str, Any]:
 
 
 def _valid_value(key: str, value: Any) -> bool:
+    if key == "bgm_volume":
+        return type(value) is int and value in BGM_VOLUMES
     if key == "language":
         return type(value) is str and value in _LANGUAGES
     return type(value) is bool
@@ -183,6 +190,43 @@ def diagnostic_summary() -> str:
         details.extend(f"{key}={event[key]}" for key in _VERSION_FIELDS if key in event)
         lines.append(" | ".join(details))
     return "\n".join(lines)
+
+
+# Audio
+
+class BackgroundMusic:
+    """One Windows MCI player owned by the desktop window."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._opened = False
+
+    @staticmethod
+    def _send(command: str) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows audio is unavailable")
+        code = ctypes.windll.winmm.mciSendStringW(command, None, 0, None)
+        if code:
+            raise OSError(code, "MCI playback failed")
+
+    def play(self, volume: int) -> None:
+        """Start looping, or adjust this player's volume without restarting."""
+        starting = not self._opened
+        if starting:
+            self._send(f'open "{self.path}" type mpegvideo alias yka_bgm')
+            self._opened = True
+        try:
+            self._send(f"setaudio yka_bgm volume to {volume * 10}")
+            if starting:
+                self._send("play yka_bgm repeat")
+        except OSError:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._opened:
+            self._send("close yka_bgm")
+            self._opened = False
 
 
 def play_completion_sound() -> None:

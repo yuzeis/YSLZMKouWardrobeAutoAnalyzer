@@ -38,6 +38,7 @@ TRUST = "YKAConfigTrust.json"
 PC_ROOT_FILES = (
     ".gitattributes",
     ".gitignore",
+    "BGM.mp3",
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
@@ -49,9 +50,6 @@ PC_ROOT_FILES = (
     "YKACapture.py",
     "YKACatalog.py",
     "YKACollector.py",
-    "YKACompactCodec.py",
-    "YKAC1Codec4.py",
-    "YKAC1Dictionary.py",
     "YKACompatibility.py",
     "YKACompatibilityMode.py",
     "YKAConfigManager.py",
@@ -72,7 +70,7 @@ PC_ROOT_FILES = (
     "YKARequirementsLock.txt",
 )
 
-PC_LEGACY_DATA_FILES = (
+PC_DATA_FILES = (
     "YKACompactCatalog.json",
     "YKACompactRegistry.json",
     "YKACompatibilityProfiles.json",
@@ -80,8 +78,8 @@ PC_LEGACY_DATA_FILES = (
     TRUST,
     DICTIONARY,
     "YKAPoolCatalog.json",
+    "YKAPoolCatalogSEA.json",
 )
-PC_DATA_FILES = (*PC_LEGACY_DATA_FILES, "YKAPoolCatalogSEA.json")
 
 PC_C2_FILES = (
     "__init__.py",
@@ -96,7 +94,6 @@ PC_PACKAGING_FILES = (
     "README.md",
     "YKABuildGiteeTree.md",
     "YKABuildGiteeTree.py",
-    "YKABuildSignedConfig.py",
     "YKASyncContent.py",
     "YKAWindowsVersionInfo.txt",
     "YSLZMKouWardrobeAutoAnalyzer.spec",
@@ -105,13 +102,10 @@ PC_PACKAGING_FILES = (
 PC_TEST_FILES = (
     "YKATestApp.py",
     "YKATestBusinessCompatibility.py",
-    "YKATestC1Codec4.py",
-    "YKATestC1Dictionary.py",
     "YKATestC2.py",
     "YKATestCapture.py",
     "YKATestCaptureFeedback.py",
     "YKATestCatalog.py",
-    "YKATestCompact.py",
     "YKATestCompatibility.py",
     "YKATestConfigBundle.py",
     "YKATestConfigManager.py",
@@ -582,7 +576,6 @@ def _collect_copy_items(pc_root: Path, android_root: Path) -> list[CopyItem]:
     pc_file_groups = (
         (".", PC_ROOT_FILES),
         ("DatAnDict", PC_DATA_FILES),
-        ("DatAnDict/legacy", PC_LEGACY_DATA_FILES),
         ("Packaging", PC_PACKAGING_FILES),
         ("Test", PC_TEST_FILES),
         ("Test/c2_vectors", PC_C2_VECTOR_FILES),

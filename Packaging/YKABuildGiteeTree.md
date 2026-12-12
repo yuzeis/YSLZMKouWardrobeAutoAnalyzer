@@ -28,8 +28,8 @@ projects:
 ```powershell
 python Packaging\YKABuildGiteeTree.py `
   --output ..\gitee-publication-staging `
-  --release-id Ver1.2-rc1 `
-  --artifact dist\YSLZMKouWardrobeAutoAnalyzer-Ver1.2-rc1-windows-x64.exe `
+  --release-id Ver1.2-rc2 `
+  --artifact dist\YKA-Ver1.2-rc2-Glücksblätterteig.exe `
   --artifact ..\YSLZMKouWardrobeAutoAnalyzerPhone\dist\product-android.apk
 ```
 

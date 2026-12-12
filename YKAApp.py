@@ -23,16 +23,11 @@ from PIL import Image, ImageTk
 import YKATheme as ui_theme
 from yka_c2 import decode_c2
 from YKAExport import (
-    LEGACY,
-    ArtifactError,
+    MAX_INPUT_BYTES,
     ImportArtifacts,
     build_import_artifacts,
     read_import,
     QR_KIND_C2_BASE64,
-    QR_KINDS,
-    QR_KIND_C1_BASE64,
-    QR_KIND_C1_BASE4096,
-    QR_KIND_COMPRESSED_JSON,
     QRCapacityError,
     QRMetadata,
     export_qr,
@@ -75,6 +70,8 @@ from YKAReport import (
     persist_wechat_export,
 )
 from YKASettings import (
+    BGM_VOLUMES,
+    BackgroundMusic,
     diagnostic_summary,
     load_settings,
     play_completion_sound,
@@ -85,7 +82,7 @@ from YKASettings import (
 
 
 APP_NAME = "YSLZMKouWardrobeAutoAnalyzer"
-APP_VERSION = "Ver1.2 rc1"
+APP_VERSION = "Ver1.2 rc2"
 APP_CODENAME = "Glücksblätterteig"
 APP_TITLE = f"{APP_NAME} {APP_VERSION} - {APP_CODENAME}"
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -94,7 +91,7 @@ POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalog.json"
 SEA_POOL_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAPoolCatalogSEA.json"
 COMPACT_CATALOG_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactCatalog.json"
 COMPACT_REGISTRY_PATH = RESOURCE_ROOT / "DatAnDict" / "YKACompactRegistry.json"
-C1_DICTIONARY_PATH = LEGACY / "YKAC1Dictionary.json"
+BGM_PATH = RESOURCE_ROOT / "BGM.mp3"
 CONFIG_TRUST_PATH = RESOURCE_ROOT / "DatAnDict" / "YKAConfigTrust.json"
 PROTOCOL_SPEC_PATH = RESOURCE_ROOT / "Docs" / "C2-WIRE-SPEC.md"
 LICENSE_PATH = RESOURCE_ROOT / "LICENSE"
@@ -386,24 +383,18 @@ def show_startup_notices(
     return True
 
 
-def qr_error_text(kind: str, error: Exception) -> str:
-    message = str(error)
-    if isinstance(error, QRCapacityError) and kind == QR_KIND_COMPRESSED_JSON:
-        return f"{message}；请切换 C2 Base64"
-    return message
+def qr_error_text(error: Exception) -> str:
+    if isinstance(error, QRCapacityError):
+        return f"{error}，请复制或保存 C2 文本"
+    return str(error)
 
 
-def qr_metadata_text(kind: str, metadata: QRMetadata) -> str:
+def qr_metadata_text(metadata: QRMetadata) -> str:
     density = "；高密度" if metadata.high_density else ""
-    guidance = (
-        "；完整衣柜建议使用 C2 Base64"
-        if kind == QR_KIND_COMPRESSED_JSON and metadata.high_density
-        else ""
-    )
     return (
-        f"{metadata.characters} 字符 / {metadata.utf8_bytes} B；"
-        f"QR v{metadata.version}-{metadata.error_correction}；"
-        f"{metadata.pixels} x {metadata.pixels} px{density}{guidance}"
+        f"{metadata.kind} · {metadata.characters} 字符 · "
+        f"QR v{metadata.version}-{metadata.error_correction} · "
+        f"{metadata.pixels} x {metadata.pixels} px{density}"
     )
 
 
@@ -493,10 +484,13 @@ class ReporterApp:
         self.compatibility_mode_var = tk.BooleanVar(value=settings["compatibility_mode"])
         self.auto_update = tk.BooleanVar(value=settings["auto_update"])
         self.sound = tk.BooleanVar(value=settings["sound"])
+        self.music = BackgroundMusic(BGM_PATH)
+        self.bgm = tk.BooleanVar(value=settings["bgm"])
+        self.bgm_volume = settings["bgm_volume"]
+        self.music_status = tk.StringVar()
         self.language = settings["language"]
         self.content_var = tk.StringVar()
         self.update_var = tk.StringVar()
-        self.qr_kind_var = tk.StringVar(value=QR_KIND_C2_BASE64)
         self._manual_import = False
         self._available = self._config_manager.load_snapshot()
         self.qr_meta_var = tk.StringVar(value="尚未生成")
@@ -612,7 +606,8 @@ class ReporterApp:
         autowrap(detail)
         panel = card(parent, self.theme)
         panel.grid(row=1, column=0, sticky="ew", pady=10)
-        box = panel.inner
+        box = ttk.Frame(panel.inner, style="CardInner.TFrame")
+        box.pack(fill="x")
         for label, variable, key in (("自动检查更新", self.auto_update, "auto_update"),
                                      ("完成时播放提示音", self.sound, "sound")):
             ttk.Checkbutton(box, text=label, variable=variable,
@@ -626,6 +621,19 @@ class ReporterApp:
         language.pack(side="left")
         language.bind("<<ComboboxSelected>>",
                       lambda _: self._set_preference("language", choices[language.current()]))
+        audio = ttk.Frame(panel.inner, style="CardInner.TFrame")
+        audio.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(audio, text="背景音乐", variable=self.bgm,
+                        command=lambda: self._set_preference("bgm", self.bgm.get())
+                        ).pack(side="left", padx=(0, 18))
+        ttk.Label(audio, text="音乐音量", style="Soft.TLabel").pack(side="left", padx=(0, 6))
+        volume = ttk.Combobox(audio, state="readonly", width=6,
+                              values=tuple(f"{level}%" for level in BGM_VOLUMES))
+        volume.current(BGM_VOLUMES.index(self.bgm_volume))
+        volume.pack(side="left")
+        volume.bind("<<ComboboxSelected>>",
+                    lambda _: self._set_preference("bgm_volume", BGM_VOLUMES[volume.current()]))
+        ttk.Label(audio, textvariable=self.music_status, style="Soft.TLabel").pack(side="left", padx=10)
         panel = card(parent, self.theme)
         panel.grid(row=2, column=0, sticky="nsew")
         box = panel.inner
@@ -640,7 +648,23 @@ class ReporterApp:
         self._notebook.bind("<<NotebookTabChanged>>", lambda _: self._refresh_diagnostics()
                             if self._notebook.index("current") == 2 else None)
 
+    def _apply_music(self) -> None:
+        try:
+            if self.bgm.get():
+                self.music.play(self.bgm_volume)
+            else:
+                self.music.close()
+        except OSError as error:
+            self.music_status.set(ui_theme.translate("背景音乐不可用", self.language)
+                                  + f" ({error.errno})")
+        else:
+            self.music_status.set("")
+
     def _set_preference(self, key, value):
+        if key in ("bgm", "bgm_volume"):
+            if key == "bgm_volume":
+                self.bgm_volume = value
+            self._apply_music()
         try:
             save_settings({key: value})
         except (OSError, ValueError) as exc:
@@ -801,8 +825,8 @@ class ReporterApp:
             content = text
             if path:
                 with Path(path).open("rb") as stream:
-                    data = stream.read(32 * 1024 * 1024 + 1)
-                if len(data) > 32 * 1024 * 1024:
+                    data = stream.read(MAX_INPUT_BYTES + 1)
+                if len(data) > MAX_INPUT_BYTES:
                     raise ValueError("导入文件过大")
                 content = data.decode("utf-8-sig")
             return read_import(content, self._config_manager.load_snapshot(), width)
@@ -824,31 +848,19 @@ class ReporterApp:
     def _code_description(artifacts):
         if artifacts.warning:
             return artifacts.warning
-        if artifacts.c2_base64:
-            count = len(artifacts.c2_base64)
-            kind = f"C2 F{artifacts.codec_id}    {artifacts.target_width} px"
-        else:
-            count = len(artifacts.c1_base64)
-            kind = f"C1 codec {artifacts.codec_id}"
-        return (f"{kind}    目录 {artifacts.catalog_id}    词典 v{artifacts.dictionary_version}"
-                f"    Base64 {count} 字符    原始 JSON {len(artifacts.raw_json.encode('utf-8'))} B")
+        return (f"C2 F{artifacts.codec_id}    {artifacts.target_width} px"
+                f"    目录 {artifacts.catalog_id}    词典 v{artifacts.dictionary_version}"
+                f"    Base64 {len(artifacts.c2_base64)} 字符"
+                f"    原始 JSON {len(artifacts.raw_json.encode('utf-8'))} B")
 
     def _show_artifacts(self, artifacts):
         self._last_import_artifacts = artifacts
-        self._replace_text(self.compressed_json_text, artifacts.compressed_json, readonly=True)
+        self._replace_text(self.c2_text, artifacts.c2_base64, readonly=True)
         if artifacts.c2_base64:
             self._c2_panel.grid()
         else:
             self._c2_panel.grid_remove()
-        self._replace_text(self.c2_text, artifacts.c2_base64, readonly=True)
-        if artifacts.c1_base64:
-            self._legacy_panel.grid()
-            self._replace_text(self.c1_base64_text, artifacts.c1_base64, readonly=True)
-            self._replace_text(self.c1_base4096_text, artifacts.c1_base4096, readonly=True)
-        kinds = artifacts.qr_kinds()
-        self.qr_selector.configure(values=kinds)
-        self.qr_kind_var.set(kinds[0])
-        self._render_selected_qr()
+        self._render_c2_qr()
 
     def _make_button(
         self,
@@ -1132,7 +1144,7 @@ class ReporterApp:
             height=8,
         )
 
-        output_grid = ttk.Frame(content, style="TFrame")
+        self._c2_panel = output_grid = ttk.Frame(content, style="TFrame")
         output_grid.grid(row=3, column=0, sticky="ew", pady=(sp["md"], 0))
         output_grid.columnconfigure(0, weight=1, uniform="compact-output")
         output_grid.columnconfigure(1, weight=1, uniform="compact-output")
@@ -1151,23 +1163,9 @@ class ReporterApp:
         qr_card.grid(row=0, column=1, sticky="nsew", padx=(sp["sm"], 0))
         qr_inner = qr_card.inner
         qr_inner.columnconfigure(0, weight=1)
-        header = ttk.Frame(qr_inner, style="CardInner.TFrame")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, sp["sm"]))
-        header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="二维码", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, sp["sm"])
+        ttk.Label(qr_inner, text="C2 二维码", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, sp["sm"])
         )
-        selector = ttk.Combobox(
-            header,
-            textvariable=self.qr_kind_var,
-            values=QR_KINDS,
-            state="readonly",
-            width=18,
-        )
-        self.qr_selector = selector
-        selector.grid(row=0, column=1, sticky="e")
-        selector.bind("<<ComboboxSelected>>", self._render_selected_qr)
-
         self.qr_canvas = tk.Canvas(
             qr_inner,
             width=320,
@@ -1204,33 +1202,6 @@ class ReporterApp:
             self.show_qr_fullscreen,
         ).pack(side="left", padx=sp["xs"])
 
-        self.compressed_json_text = self._build_artifact_text_card(
-            content, row=5, column=0, title="压缩原始 JSON", artifact="compressed", height=5)
-        self._legacy_panel = ttk.Frame(content)
-        self._legacy_panel.grid(row=6, column=0, sticky="ew")
-        self._legacy_panel.columnconfigure((0, 1), weight=1, uniform="old-codes")
-        self._legacy_panel.grid_remove()
-        self.c1_base64_text = self._build_artifact_text_card(
-            self._legacy_panel,
-            row=0,
-            column=0,
-            title="C1 Base64 压缩",
-            artifact="base64",
-            height=10,
-            pady=(sp["md"], 0),
-            padx=(0, sp["sm"]),
-        )
-        self.c1_base4096_text = self._build_artifact_text_card(
-            self._legacy_panel,
-            row=0,
-            column=1,
-            title="C1 Base4096 压缩",
-            artifact="base4096",
-            height=10,
-            pady=(sp["md"], 0),
-            padx=(sp["sm"], 0),
-        )
-
     def _build_artifact_text_card(
         self,
         parent: tk.Misc,
@@ -1246,8 +1217,6 @@ class ReporterApp:
         if pady is None:
             pady = (self.theme.space["md"], 0)
         panel = card(parent, self.theme)
-        if artifact == "c2":
-            self._c2_panel = panel
         panel.grid(
             row=row,
             column=column,
@@ -2269,20 +2238,14 @@ class ReporterApp:
         self._last_import_artifacts = None
         self._last_import_compatibility_mode_enabled = None
         self._last_import_report_revision = None
-        for widget in (
-            self.import_text,
-            self.c2_text,
-            self.compressed_json_text,
-            self.c1_base64_text,
-            self.c1_base4096_text,
-        ):
+        for widget in (self.import_text, self.c2_text):
             self._replace_text(widget, "", readonly=True)
         self._qr_source_image = None
         self._qr_preview_photo = None
         self._qr_metadata = None
         self.qr_canvas.delete("all")
         self.qr_meta_var.set("尚未生成")
-        self._legacy_panel.grid_remove()
+        self._c2_panel.grid_remove()
         self.import_badge.set("empty", "尚未生成")
         self._set_import_summary("尚未生成")
 
@@ -2410,10 +2373,10 @@ class ReporterApp:
 
         try:
             artifacts = build_import_artifacts(
-                result.code, snapshot=config_snapshot, target_width=target_width,
-                legacy=pool_catalog == SEA_POOL_CATALOG_PATH,
+                result.code, target_width=target_width,
+                snapshot=None if pool_catalog == SEA_POOL_CATALOG_PATH else config_snapshot,
             )
-        except (ArtifactError, KeyError, OSError, TypeError, ValueError) as error:
+        except (KeyError, OSError, TypeError, ValueError) as error:
             cleanup_text = ""
             if raw_export_path is not None and self._active_session is not None:
                 try:
@@ -2443,7 +2406,7 @@ class ReporterApp:
             messagebox.showwarning(
                 APP_NAME,
                 "原始微信导入 JSON 已生成，可直接复制或保存。\n\n"
-                f"压缩格式与二维码生成失败：{error}",
+                f"C2 与二维码生成失败：{error}",
             )
             return
 
@@ -2582,21 +2545,12 @@ class ReporterApp:
     def _artifact_value(self, artifact: str) -> tuple[str, str]:
         if artifact == "raw":
             return "原始 JSON", self._require_current_raw_import_code()
-        artifacts = self._require_current_artifacts()
-        if artifact == "qr":
-            kind = self.qr_kind_var.get()
-        else:
-            kinds = {
-                "c2": QR_KIND_C2_BASE64,
-                "compressed": QR_KIND_COMPRESSED_JSON,
-                "base64": QR_KIND_C1_BASE64,
-                "base4096": QR_KIND_C1_BASE4096,
-            }
-            try:
-                kind = kinds[artifact]
-            except KeyError as error:
-                raise ValueError("未知输出类型") from error
-        return kind, artifacts.qr_payload(kind)
+        if artifact not in ("c2", "qr"):
+            raise ValueError("未知输出类型")
+        code = self._require_current_artifacts().c2_base64
+        if not code:
+            raise ValueError("本次结果没有 C2 导入码")
+        return QR_KIND_C2_BASE64, code
 
     def copy_artifact(self, artifact: str) -> None:
         try:
@@ -2634,17 +2588,10 @@ class ReporterApp:
             messagebox.showerror(APP_NAME, str(error))
             return
         is_json = artifact == "raw"
-        names = {
-            "c2": "wechat-import-c2-base64.txt",
-            "raw": "wechat-import-code.json",
-            "compressed": "wechat-import-compressed-j1.txt",
-            "base64": "wechat-import-c1-base64.txt",
-            "base4096": "wechat-import-c1-base4096.txt",
-        }
         target = filedialog.asksaveasfilename(
             title=f"保存{label}",
             defaultextension=".json" if is_json else ".txt",
-            initialfile=names.get(artifact, "wechat-import-code.txt"),
+            initialfile="wechat-import-code.json" if is_json else "wechat-import-c2-base64.txt",
             filetypes=(
                 [("JSON", "*.json"), ("Text", "*.txt")]
                 if is_json
@@ -2672,21 +2619,19 @@ class ReporterApp:
             raise ValueError("二维码渲染器没有返回 Pillow 图像")
         return value
 
-    def _render_selected_qr(self, _event: tk.Event | None = None) -> None:
+    def _render_c2_qr(self) -> None:
         self.qr_canvas.delete("all")
         self._qr_source_image = None
         self._qr_preview_photo = None
         self._qr_metadata = None
-        if self._last_import_artifacts is None:
+        if not self._last_import_artifacts or not self._last_import_artifacts.c2_base64:
             self.qr_meta_var.set("尚未生成")
             return
-        kind = self.qr_kind_var.get()
         try:
-            payload = self._last_import_artifacts.qr_payload(kind)
-            rendered, metadata = export_qr(kind, payload)
+            rendered, metadata = export_qr(QR_KIND_C2_BASE64, self._last_import_artifacts.c2_base64)
             source = self._as_pil_image(rendered).copy()
         except Exception as error:
-            self.qr_meta_var.set(f"二维码生成失败：{qr_error_text(kind, error)}")
+            self.qr_meta_var.set(f"二维码生成失败：{qr_error_text(error)}")
             self.qr_canvas.create_text(
                 160,
                 160,
@@ -2701,7 +2646,7 @@ class ReporterApp:
         self._qr_preview_photo = ImageTk.PhotoImage(preview)
         self._qr_metadata = metadata
         self.qr_canvas.create_image(160, 160, image=self._qr_preview_photo)
-        self.qr_meta_var.set(qr_metadata_text(kind, metadata))
+        self.qr_meta_var.set(qr_metadata_text(metadata))
 
     def save_qr_png(self) -> None:
         try:
@@ -2711,16 +2656,10 @@ class ReporterApp:
         except Exception as error:
             messagebox.showerror(APP_NAME, str(error))
             return
-        slug = {
-            QR_KIND_COMPRESSED_JSON: "compressed-json",
-            QR_KIND_C1_BASE64: "c1-base64",
-            QR_KIND_C1_BASE4096: "c1-base4096",
-            QR_KIND_C2_BASE64: "c2-base64",
-        }[kind]
         target = filedialog.asksaveasfilename(
             title=f"保存{kind}二维码",
             defaultextension=".png",
-            initialfile=f"yka-{slug}-qr.png",
+            initialfile="yka-c2-base64-qr.png",
             filetypes=[("PNG", "*.png")],
         )
         if target:
@@ -2763,10 +2702,7 @@ class ReporterApp:
 
     def show_protocol_spec(self) -> None:
         try:
-            path = PROTOCOL_SPEC_PATH
-            if self._last_import_artifacts and self._last_import_artifacts.c1_base64:
-                path = path.with_name("YKAProtocolSpec.md")
-            content = path.read_text(encoding="utf-8")
+            content = PROTOCOL_SPEC_PATH.read_text(encoding="utf-8")
         except OSError as error:
             messagebox.showerror(APP_NAME, f"无法读取压缩协议\n\n{error}")
             return
@@ -3052,20 +2988,14 @@ def main() -> int:
         app._manual_import = True
         app._last_import_report_revision = app._report_revision
         app._show_artifacts(smoke_artifacts)
-        legacy = json.loads((LEGACY / "YKACompactCatalog.json").read_bytes())
-        rows = [[pool["key"], 0, 0] for pool in legacy["ordinary"]]
-        rows.extend([pool["key"], 0] for pool in legacy["background"])
-        old = build_import_artifacts(json.dumps(rows, separators=(",", ":")), snapshot=snapshot,
-                                     legacy=True, target_width=legacy["default_width"])
-        smoke_qr = {}
-        for kind in QR_KINDS:
-            source = old if kind.startswith("C1 ") else smoke_artifacts
-            image, metadata = export_qr(kind, source.qr_payload(kind))
-            smoke_qr[kind] = {
-                "version": metadata.version,
-                "ecc": metadata.error_correction,
-                "pixels": image.size[0],
-            }
+        metadata = app._qr_metadata
+        if metadata is None or not BGM_PATH.is_file():
+            raise RuntimeError("C2 QR or background music resource unavailable")
+        smoke_qr = {metadata.kind: {
+            "version": metadata.version,
+            "ecc": metadata.error_correction,
+            "pixels": metadata.pixels,
+        }}
         try:
             scapy_interfaces: dict[str, Any] = {
                 "count": len(list_scapy_interfaces())
@@ -3084,11 +3014,9 @@ def main() -> int:
                 "pool_catalog": POOL_CATALOG_PATH.is_file(),
                 "compact_catalog": COMPACT_CATALOG_PATH.is_file(),
                 "compact_registry": COMPACT_REGISTRY_PATH.is_file(),
-                "c1_dictionary": C1_DICTIONARY_PATH.is_file(),
-                "c1_dictionary_id": old.dictionary_id,
-                "c1_dictionary_version": old.dictionary_version,
-                "qr_kinds": list(QR_KINDS),
-                "import_layout": "C2 + QR + JSON + J1",
+                "bgm_bytes": BGM_PATH.stat().st_size,
+                "qr_kinds": list(smoke_qr),
+                "import_layout": "C2 + QR + JSON",
                 "config_version": snapshot.config_version,
                 "dictionary_version": snapshot.dictionary.dictionary_version,
                 "catalog_id": compact_catalog["catalog_id"],
@@ -3115,7 +3043,11 @@ def main() -> int:
         root.destroy()
         return 0
     root.deiconify()
-    root.mainloop()
+    try:
+        app._apply_music()
+        root.mainloop()
+    finally:
+        app.music.close()
     return 0
 
 

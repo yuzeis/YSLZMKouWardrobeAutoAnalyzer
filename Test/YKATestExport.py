@@ -9,16 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from YKAC2 import QR_KIND_C2_BASE64, decode_c2
-from YKACompactCodec import (
+from YKACompactCodec import decode_j1, encode_j1
+from YKAConfigManager import ConfigManager, ConfigSnapshot
+from YKAExport import (
     QR_KIND_C1_BASE4096,
     QR_KIND_C1_BASE64,
+    QR_KIND_C2_BASE64,
     QR_KIND_COMPRESSED_JSON,
-    decode_j1,
-    encode_j1,
+    ImportArtifacts,
+    build_import_artifacts,
+    read_import,
 )
-from YKAConfigManager import ConfigManager, ConfigSnapshot
-from YKAExport import ImportArtifacts, build_import_artifacts, read_import
+from yka_c2 import decode_c2
 from yka_c2.yka_c2 import wire_header
 
 
@@ -89,6 +91,7 @@ def test_signed_current_export_projects_368_to_367(snapshot: ConfigSnapshot, cur
     assert len(current_rows) == 368
     assert artifacts.target_width == 261
     assert artifacts.qr_kinds() == (QR_KIND_C2_BASE64, QR_KIND_COMPRESSED_JSON)
+    assert set(artifacts.transports()) == {"raw_json", "compressed_json", "c2_base64"}
     compact = artifacts.qr_payload(QR_KIND_C2_BASE64)
     assert wire_header(base64.b64decode(compact, validate=True)) == (1, 7)
     assert (artifacts.codec_id, artifacts.catalog_id) == (1, 7)
@@ -121,6 +124,21 @@ def test_legacy_c1_import_recovers_both_transports(source: str, c1_json: str) ->
     assert artifacts.qr_payload(QR_KIND_C1_BASE4096) == C1_BASE4096
     assert (artifacts.codec_id, artifacts.catalog_id) == (4, "00000103")
     assert not artifacts.c2_base64
+    assert set(artifacts.transports()) == {"raw_json", "compressed_json", "c1_base64", "c1_base4096"}
+
+
+def test_signed_legacy_catalog_and_saved_codes_share_the_same_result(c1_json: str) -> None:
+    from YKAExport import LEGACY, build_c1_artifacts
+
+    result = build_c1_artifacts(
+        c1_json, target_width=261,
+        catalog_path=LEGACY / "YKACompactCatalog.json",
+        registry_path=LEGACY / "YKACompactRegistry.json",
+        dictionary_path=LEGACY / "YKAC1Dictionary.json",
+        trust_path=LEGACY / "YKAConfigTrust.json",
+    )
+    assert result == read_import(C1_BASE64, None)
+    assert result == build_import_artifacts(c1_json, snapshot=None, target_width=261, legacy=True)
 
 
 def test_history_preserves_saved_c2_and_full_json(

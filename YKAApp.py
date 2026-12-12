@@ -21,12 +21,14 @@ from typing import Any, Callable
 from PIL import Image, ImageTk
 
 import YKATheme as ui_theme
-from YKACompactCodec import ArtifactError
-from YKAExport import ImportArtifacts, build_import_artifacts, read_import, LEGACY
-from YKAC2 import QR_KIND_C2_BASE64, decode_c2
-import YKADiagnostics as diagnostics
-from YKALanguage import apply_language, resolve_language
-from YKAQR import (
+from yka_c2 import decode_c2
+from YKAExport import (
+    LEGACY,
+    ArtifactError,
+    ImportArtifacts,
+    build_import_artifacts,
+    read_import,
+    QR_KIND_C2_BASE64,
     QR_KINDS,
     QR_KIND_C1_BASE64,
     QR_KIND_C1_BASE4096,
@@ -36,6 +38,8 @@ from YKAQR import (
     export_qr,
 )
 from YKATheme import (
+    apply_language,
+    resolve_language,
     Banner,
     StatusBadge,
     autowrap,
@@ -70,7 +74,14 @@ from YKAReport import (
     cleanup_session_capture_files,
     persist_wechat_export,
 )
-from YKASettings import load_settings, save_settings, save_compatibility_mode
+from YKASettings import (
+    diagnostic_summary,
+    load_settings,
+    play_completion_sound,
+    record_diagnostic,
+    save_compatibility_mode,
+    save_settings,
+)
 
 
 APP_NAME = "YSLZMKouWardrobeAutoAnalyzer"
@@ -500,7 +511,7 @@ class ReporterApp:
         self._refresh_diagnostics()
         self.root.bind("<FocusIn>", self._on_focus, add="+")
         if "--smoke-test" not in sys.argv:
-            diagnostics.record("startup", "ok" if self._available else "failed", snapshot=self._available)
+            record_diagnostic("startup", "ok" if self._available else "failed", snapshot=self._available)
             self._check_updates()
 
     # ------------------------------------------------------------------ 布局
@@ -643,12 +654,12 @@ class ReporterApp:
             self._check_updates()
 
     def _refresh_diagnostics(self):
-        self._replace_text(self.diagnostic_text, diagnostics.summary(), readonly=True)
+        self._replace_text(self.diagnostic_text, diagnostic_summary(), readonly=True)
         self.diagnostic_text.see("end")
 
     def _copy_diagnostics(self):
         self._refresh_diagnostics()
-        text = diagnostics.summary()
+        text = diagnostic_summary()
         if text:
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
@@ -687,7 +698,7 @@ class ReporterApp:
         started = time.monotonic()
 
         def finished(result, snapshot):
-            diagnostics.record("update", result, elapsed_ms=int((time.monotonic()-started)*1000),
+            record_diagnostic("update", result, elapsed_ms=int((time.monotonic()-started)*1000),
                                snapshot=snapshot)
             self._events.put(("update", "", (result, snapshot), None))
 
@@ -718,7 +729,7 @@ class ReporterApp:
         counts = {"errors": errors, "streams": len(protocol.get("streams", [])),
                   "retries": getattr(self, "_live_analysis_retry_count", 0),
                   "candidates": sum(protocol.get("candidate_game_message_counts", {}).values())}
-        diagnostics.record(stage, "failed" if protocol.get("status") == "decode_error" else
+        record_diagnostic(stage, "failed" if protocol.get("status") == "decode_error" else
                            "partial" if errors or protocol.get("status") != "decoded" else "ok",
                            elapsed_ms=int((time.monotonic() - started) * 1000), counts=counts,
                            snapshot=getattr(self, "_capture_config_snapshot", None))
@@ -1351,11 +1362,11 @@ class ReporterApp:
                 result = work()
             except Exception as error:
                 if stage:
-                    diagnostics.record(stage, "failed", elapsed_ms=int((time.monotonic()-started)*1000))
+                    record_diagnostic(stage, "failed", elapsed_ms=int((time.monotonic()-started)*1000))
                 self._events.put(("error", label, error, None))
             else:
                 if stage in {"import", "analysis"}:
-                    diagnostics.record(stage, "ok", elapsed_ms=int((time.monotonic()-started)*1000))
+                    record_diagnostic(stage, "ok", elapsed_ms=int((time.monotonic()-started)*1000))
                 self._events.put(("ok", label, result, on_success))
 
         threading.Thread(target=runner, name=f"yka-{label}", daemon=True).start()
@@ -2289,26 +2300,8 @@ class ReporterApp:
             raise RuntimeError("最终报告缺少生成时间")
         if not isinstance(persistence, dict) or persistence.get("state") != "final":
             raise RuntimeError("最终报告尚未落盘")
-        transports = {"raw_json": raw_json}
-        catalog_id: str | None = None
-        codec_id: int | None = None
-        dictionary_id: str | None = None
-        dictionary_version: int | None = None
-        if artifacts is not None:
-            transports.update(
-                {
-                    "compressed_json": artifacts.compressed_json,
-                    "c1_base64": artifacts.c1_base64,
-                    "c1_base4096": artifacts.c1_base4096,
-                }
-            )
-            if getattr(artifacts, "c2_base64", ""):
-                transports["c2_base64"] = artifacts.c2_base64
-            transports = {key: value for key, value in transports.items() if value}
-            catalog_id = artifacts.catalog_id
-            codec_id = artifacts.codec_id
-            dictionary_id = getattr(artifacts, "dictionary_id", None)
-            dictionary_version = getattr(artifacts, "dictionary_version", None)
+        transports = artifacts.transports() if artifacts else {"raw_json": raw_json}
+        codec_id = artifacts.codec_id if artifacts else None
         import_result = getattr(self, "_last_import_result", None)
         compatibility_applied = bool(
             import_result is not None
@@ -2328,10 +2321,10 @@ class ReporterApp:
                 "compatibility_profile") or {}).get("configuration"),
             "c2_format_version": codec_id if transports.get("c2_base64") else None,
             "report_path": persistence.get("path"),
-            "catalog_id": catalog_id,
+            "catalog_id": artifacts.catalog_id if artifacts else None,
             "codec_id": codec_id,
-            "dictionary_id": dictionary_id,
-            "dictionary_version": dictionary_version,
+            "dictionary_id": artifacts.dictionary_id if artifacts else None,
+            "dictionary_version": artifacts.dictionary_version if artifacts else None,
             "compatibility_mode": {
                 "enabled": compatibility_enabled,
                 "applied": compatibility_applied,
@@ -2396,7 +2389,7 @@ class ReporterApp:
                 compatibility_mode=compatibility_mode,
             )
         except (ImportDataError, KeyError, OSError, TypeError, ValueError) as error:
-            diagnostics.record("export", "failed", elapsed_ms=int((time.monotonic()-started)*1000))
+            record_diagnostic("export", "failed", elapsed_ms=int((time.monotonic()-started)*1000))
             self.import_badge.set("error", "生成失败")
             messagebox.showerror(APP_NAME, f"生成失败\n\n{error}")
             return
@@ -2521,11 +2514,11 @@ class ReporterApp:
             f"{warning_text}"
         )
 
-        diagnostics.record("export", "partial" if artifacts.warning or persistence_error else "ok",
+        record_diagnostic("export", "partial" if artifacts.warning or persistence_error else "ok",
                            elapsed_ms=int((time.monotonic()-started)*1000),
                            counts={"rows": len(result.records)}, snapshot=config_snapshot)
         if not persistence_error and self.sound.get():
-            diagnostics.play_completion_sound()
+            play_completion_sound()
         self._notebook.select(1)
         self._import_scroll_canvas.yview_moveto(0)
 
@@ -2590,21 +2583,20 @@ class ReporterApp:
         if artifact == "raw":
             return "原始 JSON", self._require_current_raw_import_code()
         artifacts = self._require_current_artifacts()
-        values = {
-            "c2": ("C2 Base64", artifacts.c2_base64),
-            "compressed": ("压缩原始 JSON", artifacts.compressed_json),
-            "base64": ("C1 Base64", artifacts.c1_base64),
-            "base4096": ("C1 Base4096", artifacts.c1_base4096),
-        }
         if artifact == "qr":
             kind = self.qr_kind_var.get()
-            return kind, artifacts.qr_payload(kind)
-        try:
-            if not values[artifact][1]:
-                raise ValueError("本次结果没有此格式")
-            return values[artifact]
-        except KeyError as error:
-            raise ValueError("未知输出类型") from error
+        else:
+            kinds = {
+                "c2": QR_KIND_C2_BASE64,
+                "compressed": QR_KIND_COMPRESSED_JSON,
+                "base64": QR_KIND_C1_BASE64,
+                "base4096": QR_KIND_C1_BASE4096,
+            }
+            try:
+                kind = kinds[artifact]
+            except KeyError as error:
+                raise ValueError("未知输出类型") from error
+        return kind, artifacts.qr_payload(kind)
 
     def copy_artifact(self, artifact: str) -> None:
         try:

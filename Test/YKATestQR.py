@@ -7,9 +7,9 @@ import zlib
 import pytest
 
 import YKACompactCodec as codec
-import YKAQR
+import YKAExport
 from YKACompactCodec import encode_base4096, encode_base64, encode_j1
-from YKAQR import (
+from YKAExport import (
     QR_KINDS,
     QR_KIND_C1_BASE4096,
     QR_KIND_C1_BASE64,
@@ -81,9 +81,9 @@ def test_qr_capacity_failure_has_a_stable_exception_type(
 
         def make(self, *, fit: bool) -> None:
             assert fit is True
-            raise YKAQR.DataOverflowError()
+            raise YKAExport.DataOverflowError()
 
-    monkeypatch.setattr(YKAQR.qrcode, "QRCode", AlwaysOverflow)
+    monkeypatch.setattr(YKAExport.qrcode, "QRCode", AlwaysOverflow)
 
     with pytest.raises(QRCapacityError, match="容量不足"):
         export_qr(QR_KIND_COMPRESSED_JSON, encode_j1('[["a",0,0]]'))
@@ -106,7 +106,7 @@ def test_qr_does_not_relabel_unrelated_value_errors(
             assert fit is True
             raise ValueError("unrelated QR failure")
 
-    monkeypatch.setattr(YKAQR.qrcode, "QRCode", BrokenQRCode)
+    monkeypatch.setattr(YKAExport.qrcode, "QRCode", BrokenQRCode)
 
     with pytest.raises(ValueError, match="unrelated QR failure"):
         export_qr(QR_KIND_COMPRESSED_JSON, encode_j1('[["a",0,0]]'))
@@ -135,7 +135,7 @@ def test_dense_catalog_uses_c1_qr_when_j1_exceeds_capacity() -> None:
         for index, pool in enumerate(view.background)
     )
     raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-    artifacts = codec.build_import_artifacts(
+    artifacts = YKAExport.build_c1_artifacts(
         raw,
         catalog_path=catalog_path,
         registry_path=registry_path,

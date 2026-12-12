@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import YKACompactCodec as codec
+from YKAExport import ArtifactError, ImportArtifacts, build_c1_artifacts
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -326,24 +327,25 @@ def _all_zero_code(*, draw_count: int = 0) -> str:
 
 def test_artifacts_are_generated_atomically_and_preserve_draw_counts() -> None:
     code = _all_zero_code(draw_count=460)
-    artifacts = codec.build_import_artifacts(
+    artifacts = build_c1_artifacts(
         code,
         catalog_path=CATALOG,
         registry_path=REGISTRY,
         target_width=261,
     )
+    assert isinstance(artifacts, ImportArtifacts)
     assert artifacts.raw_json == code
     assert artifacts.codec_id == 4
     assert artifacts.catalog_id == "00000103"
     assert len(artifacts.compressed_json) < len(code)
     assert len(artifacts.c1_base4096) < len(artifacts.c1_base64)
-    with pytest.raises(codec.ArtifactError, match="原始 JSON"):
+    with pytest.raises(ArtifactError, match="原始 JSON"):
         artifacts.qr_payload("原始 JSON")
 
 
 def test_artifact_generation_rejects_noncanonical_json() -> None:
-    with pytest.raises(codec.ArtifactError):
-        codec.build_import_artifacts(
+    with pytest.raises(ArtifactError):
+        build_c1_artifacts(
             '[ ["bad", 0, 0] ]',
             catalog_path=CATALOG,
             registry_path=REGISTRY,
@@ -357,8 +359,8 @@ def test_artifact_generation_rejects_cross_catalog_key_order_mismatch() -> None:
     source_keys = [str(row[0]) for row in rows]
     source_keys[0], source_keys[1] = source_keys[1], source_keys[0]
 
-    with pytest.raises(codec.ArtifactError, match="键序不一致"):
-        codec.build_import_artifacts(
+    with pytest.raises(ArtifactError, match="键序不一致"):
+        build_c1_artifacts(
             code,
             catalog_path=CATALOG,
             registry_path=REGISTRY,

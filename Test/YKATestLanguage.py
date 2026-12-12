@@ -7,9 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import YKALanguage
-from YKALanguage import apply_language, resolve_language, translate
-from YKATheme import StatusBadge
+import YKATheme
+from YKATheme import StatusBadge, apply_language, resolve_language, translate
 
 
 @pytest.mark.parametrize(
@@ -17,9 +16,9 @@ from YKATheme import StatusBadge
     ((0x0804, "zh"), (0x1004, "zh"), (0x0409, "en"), (0x0411, "en")),
 )
 def test_windows_ui_language_takes_priority(monkeypatch, ui_language, expected) -> None:
-    monkeypatch.setattr(YKALanguage, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(YKATheme, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(
-        YKALanguage.ctypes,
+        YKATheme.ctypes,
         "windll",
         SimpleNamespace(kernel32=SimpleNamespace(GetUserDefaultUILanguage=lambda: ui_language)),
         raising=False,
@@ -28,7 +27,7 @@ def test_windows_ui_language_takes_priority(monkeypatch, ui_language, expected) 
     def unexpected_locale():
         pytest.fail("A successful UI language query must take priority over locale")
 
-    monkeypatch.setattr(YKALanguage.locale, "getlocale", unexpected_locale)
+    monkeypatch.setattr(YKATheme.locale, "getlocale", unexpected_locale)
     assert resolve_language("system") == expected
     assert resolve_language("zh") == "zh"
     assert resolve_language("en") == "en"
@@ -39,9 +38,9 @@ def test_windows_ui_language_takes_priority(monkeypatch, ui_language, expected) 
     (("zh-Hans-SG", "zh"), ("Chinese (Simplified)_Singapore", "zh"), ("en_SG", "en"), (None, "en")),
 )
 def test_system_language_falls_back_to_locale(monkeypatch, locale_name, expected) -> None:
-    monkeypatch.setattr(YKALanguage, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(YKALanguage.ctypes, "windll", SimpleNamespace(), raising=False)
-    monkeypatch.setattr(YKALanguage.locale, "getlocale", lambda: (locale_name, None))
+    monkeypatch.setattr(YKATheme, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(YKATheme.ctypes, "windll", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(YKATheme.locale, "getlocale", lambda: (locale_name, None))
     assert resolve_language("system") == expected
 
 

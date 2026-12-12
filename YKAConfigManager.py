@@ -18,7 +18,7 @@ import threading
 from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urljoin
-from YKAC2 import C2Dictionary, load_dictionary_bytes, validate_pool_subset
+from yka_c2 import C2Dictionary, load_dictionary_bytes, validate_pool_subset
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from YKACore import DATA_ROOT, PROJECT_ROOT, append_jsonl, atomic_write_json, now_iso

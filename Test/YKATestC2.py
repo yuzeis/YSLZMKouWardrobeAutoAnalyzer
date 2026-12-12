@@ -12,8 +12,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 import pytest
 
-from YKAC2 import build_c2, decode_c2, load_dictionary_bytes, project_rows, validate_pool_subset
-from YKAQR import QR_KIND_C2_BASE64, export_qr
+from yka_c2 import build_c2, decode_c2, load_dictionary_bytes, project_rows, validate_pool_subset
+from YKAExport import QR_KIND_C2_BASE64, export_qr
 from yka_c2.yka_c2 import wire_header
 from yka_c2.yka_c2_dictionary import (
     FORMAT_VERSIONS_WITH_2,

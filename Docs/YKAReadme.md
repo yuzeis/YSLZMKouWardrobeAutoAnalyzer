@@ -87,12 +87,12 @@ TCP 尾部缺包不会抹除首个缺口前已经完整验证的页面数据；�
 
 - `YKAApp.py` 提供 GUI 和采集子进程入口
 - `YKAConfigManager.py` 校验、缓存并切换签名配置与词典
-- `YKAExport.py` 统一处理导出、重新打开和历史格式校验
-- `YKAC2.py` 与 `yka_c2/` 实现 C2 投影、编解码和签名词典校验
+- `YKAExport.py` 统一处理导出、历史记录读取、二维码校验和渲染
+- `yka_c2/` 实现 C2 投影、编解码和签名词典校验
 - `YKACompactCodec.py`、`YKAC1Codec4.py`、`YKAC1Dictionary.py` 负责 J1 及旧 C1 兼容
 - `YKACompatibilityMode.py` 根据证据决定兼容模式能放宽的条件
-- `YKASettings.py`、`YKALanguage.py`、`YKADiagnostics.py` 管理偏好、界面语言和本地诊断
-- `YKAQR.py`：二维码校验和图像渲染
+- `YKASettings.py` 管理偏好、本地诊断和完成提示音
+- `YKATheme.py` 管理界面组件、主题和界面语言
 - `YKACore.py`：合并后的运行配置与 JSON/JSONL 基础读写
 - `Test/YKATest*.py`：测试源码
 - `DatAnDict/*.json`：当前内置资源和 SEA 目录，历史 C1 资源位于 `legacy/`

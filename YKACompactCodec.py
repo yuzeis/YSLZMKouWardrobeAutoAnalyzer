@@ -32,10 +32,6 @@ MAX_BASE64_CHARACTERS = 4 * ((MAX_WIRE_BYTES + 2) // 3)
 MAX_BASE4096_CHARACTERS = ((MAX_WIRE_BYTES + 1) * 8 + 11) // 12
 MAX_J1_CHARACTERS = 2 * MAX_JSON_BYTES + 64
 
-QR_KIND_COMPRESSED_JSON = "压缩原始 JSON"
-QR_KIND_C1_BASE64 = "C1 Base64"
-QR_KIND_C1_BASE4096 = "C1 Base4096"
-
 
 class CodecError(ValueError):
     """Raised for malformed catalogs, canonical JSON, or compact wire data."""
@@ -43,10 +39,6 @@ class CodecError(ValueError):
 
 class TransportError(ValueError):
     """Raised when a textual transport is malformed or non-canonical."""
-
-
-class ArtifactError(ValueError):
-    """Raised when the import artifacts cannot be generated atomically."""
 
 
 _BASE64_RE = re.compile(
@@ -1004,139 +996,6 @@ def decode_j1(code: str) -> str:
 
 def decode_j1_object(code: str) -> list[Any]:
     return json.loads(decode_j1(code))
-
-
-@dataclass(frozen=True)
-class ImportArtifacts:
-    raw_json: str
-    compressed_json: str
-    c1_base64: str
-    c1_base4096: str
-    wire: bytes
-    catalog_id: str
-    codec_id: int
-    target_width: int
-    dictionary_id: str | None = None
-    dictionary_version: int | None = None
-
-    def qr_payload(self, kind: str) -> str:
-        values = {
-            QR_KIND_COMPRESSED_JSON: self.compressed_json,
-            QR_KIND_C1_BASE64: self.c1_base64,
-            QR_KIND_C1_BASE4096: self.c1_base4096,
-        }
-        try:
-            return values[kind]
-        except KeyError as error:
-            raise ArtifactError("二维码不提供原始 JSON 选项") from error
-
-
-def _validate_expected_pool_keys(
-    catalog: dict[str, Any],
-    expected_pool_keys: Sequence[str] | None,
-) -> None:
-    if expected_pool_keys is None:
-        return
-    source_order = tuple(expected_pool_keys)
-    if any(not isinstance(key, str) or not key for key in source_order):
-        raise ArtifactError("卡池目录键序包含无效 key")
-    compact_order = tuple(
-        str(pool["key"])
-        for pool in (*catalog["ordinary"], *catalog["background"])
-    )
-    if source_order == compact_order:
-        return
-    mismatch = next(
-        (
-            index
-            for index, (source_key, compact_key) in enumerate(
-                zip(source_order, compact_order)
-            )
-            if source_key != compact_key
-        ),
-        min(len(source_order), len(compact_order)),
-    )
-    source_key = (
-        source_order[mismatch] if mismatch < len(source_order) else "<结束>"
-    )
-    compact_key = (
-        compact_order[mismatch] if mismatch < len(compact_order) else "<结束>"
-    )
-    raise ArtifactError(
-        "卡池目录与紧凑目录键序不一致："
-        f"第 {mismatch + 1} 项为 {source_key!r} / {compact_key!r}"
-    )
-
-
-def build_import_artifacts(
-    raw_json: str,
-    *,
-    catalog_path: Path | dict[str, Any],
-    registry_path: Path | dict[str, Any],
-    target_width: int,
-    expected_pool_keys: Sequence[str] | None = None,
-    dictionary_path: Path | None = None,
-    trust_path: Path | None = None,
-) -> ImportArtifacts:
-    """Build and self-verify raw, J1, T1, and T2 representations."""
-    try:
-        catalog = load_catalog(catalog_path, registry_path)
-        dictionary_id: str | None = None
-        dictionary_version: int | None = None
-        if dictionary_path is not None or trust_path is not None:
-            if dictionary_path is None or trust_path is None:
-                raise ArtifactError("C1 字典与信任根必须同时提供")
-            from YKAC1Dictionary import load_dictionary
-
-            dictionary = load_dictionary(dictionary_path, trust_path)
-            catalog_id = str(catalog.get("catalog_id") or "")
-            try:
-                active_catalog = dictionary.catalogs[catalog_id]
-            except KeyError as error:
-                raise ArtifactError(
-                    "签名 C1 字典不包含当前紧凑目录"
-                ) from error
-            if (
-                active_catalog.get("catalog_id") != catalog.get("catalog_id")
-                or active_catalog.get("content_sha256")
-                != catalog.get("content_sha256")
-            ):
-                raise ArtifactError("签名 C1 字典与当前紧凑目录不匹配")
-            catalog = active_catalog
-            dictionary_id = dictionary.dictionary_id
-            dictionary_version = dictionary.dictionary_version
-        _validate_expected_pool_keys(catalog, expected_pool_keys)
-        compressed = encode_j1(raw_json)
-        if decode_j1(compressed) != raw_json:
-            raise ArtifactError("J1 往返校验不一致")
-
-        wire = encode(raw_json, catalog, target_width=target_width)
-        if decode(wire, catalog) != raw_json:
-            raise ArtifactError("C1 wire 往返校验不一致")
-
-        base64_text = encode_base64(wire)
-        if decode_base64(base64_text) != wire:
-            raise ArtifactError("C1 Base64 往返校验不一致")
-        base4096_text = encode_base4096(wire)
-        if decode_base4096(base4096_text) != wire:
-            raise ArtifactError("C1 Base4096 往返校验不一致")
-    except (CodecError, TransportError, OSError, ValueError) as error:
-        if isinstance(error, ArtifactError):
-            raise
-        raise ArtifactError(str(error)) from error
-
-    return ImportArtifacts(
-        raw_json=raw_json,
-        compressed_json=compressed,
-        c1_base64=base64_text,
-        c1_base4096=base4096_text,
-        wire=wire,
-        catalog_id=str(catalog["catalog_id"]),
-        codec_id=wire_codec_id(wire),
-        target_width=target_width,
-        dictionary_id=dictionary_id,
-        dictionary_version=dictionary_version,
-    )
 
 
 def decode_with_dictionary(

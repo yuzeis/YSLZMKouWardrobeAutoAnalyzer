@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-import YKADiagnostics as diagnostics
+import YKASettings as settings
 
 
 @pytest.fixture
 def diagnostics_path(tmp_path, monkeypatch):
     path = tmp_path / "diagnostics.json"
-    monkeypatch.setattr(diagnostics, "DIAGNOSTICS_PATH", path)
+    monkeypatch.setattr(settings, "DIAGNOSTICS_PATH", path)
     return path
 
 
@@ -23,14 +23,14 @@ def test_diagnostics_persists_only_approved_fields(diagnostics_path) -> None:
         dictionary=SimpleNamespace(dictionary_version=4),
         compact_catalog={"catalog_id": 7, "path": str(diagnostics_path.parent / "account.json")},
     )
-    assert diagnostics.summary() == ""
-    diagnostics.record(
+    assert settings.diagnostic_summary() == ""
+    settings.record_diagnostic(
         "analysis", "partial", elapsed_ms=21,
         counts={"packets": 42, "errors": True, "rows": -1, "url": "https://example.invalid/"},
         snapshot=snapshot,
     )
-    diagnostics.record("https://example.invalid/", "ok")
-    diagnostics.record("export", str(diagnostics_path.parent / "report.xlsx"))
+    settings.record_diagnostic("https://example.invalid/", "ok")
+    settings.record_diagnostic("export", str(diagnostics_path.parent / "report.xlsx"))
     expected = [{
         "stage": "analysis",
         "outcome": "partial",
@@ -41,8 +41,8 @@ def test_diagnostics_persists_only_approved_fields(diagnostics_path) -> None:
         "catalog_id": 7,
     }]
     assert json.loads(diagnostics_path.read_text(encoding="utf-8")) == expected
-    assert diagnostics.history() == expected
-    assert diagnostics.summary() == (
+    assert settings.diagnostic_history() == expected
+    assert settings.diagnostic_summary() == (
         "analysis partial (21 ms) | packets=42 | config_version=13 | "
         "dictionary_version=4 | catalog_id=7"
     )
@@ -50,8 +50,8 @@ def test_diagnostics_persists_only_approved_fields(diagnostics_path) -> None:
 
 def test_diagnostics_keeps_50_latest_records(diagnostics_path) -> None:
     for elapsed_ms in range(52):
-        diagnostics.record("capture", "ok", elapsed_ms=elapsed_ms)
-    assert [event["elapsed_ms"] for event in diagnostics.history()] == list(range(2, 52))
+        settings.record_diagnostic("capture", "ok", elapsed_ms=elapsed_ms)
+    assert [event["elapsed_ms"] for event in settings.diagnostic_history()] == list(range(2, 52))
     assert len(json.loads(diagnostics_path.read_text(encoding="utf-8"))) == 50
 
 
@@ -68,20 +68,20 @@ def test_diagnostics_filters_unexpected_fields_from_existing_history(diagnostics
         }]),
         encoding="utf-8",
     )
-    assert diagnostics.summary() == "import failed (0 ms) | errors=1"
+    assert settings.diagnostic_summary() == "import failed (0 ms) | errors=1"
     diagnostics_path.write_text("[", encoding="utf-8")
-    assert diagnostics.history() == []
-    diagnostics.record("startup", "ok")
-    assert diagnostics.summary() == "startup ok (0 ms)"
+    assert settings.diagnostic_history() == []
+    settings.record_diagnostic("startup", "ok")
+    assert settings.diagnostic_summary() == "startup ok (0 ms)"
 
 
 def test_diagnostics_ignores_a_write_failure(diagnostics_path, monkeypatch) -> None:
     def fail_write(path, value):
         raise PermissionError("write denied")
 
-    monkeypatch.setattr(diagnostics, "atomic_write_json", fail_write)
-    diagnostics.record("startup", "ok")
-    assert diagnostics.history() == []
+    monkeypatch.setattr(settings, "atomic_write_json", fail_write)
+    settings.record_diagnostic("startup", "ok")
+    assert settings.diagnostic_history() == []
 
 
 def test_completion_sound_requests_windows_async_alias(monkeypatch) -> None:
@@ -92,5 +92,5 @@ def test_completion_sound_requests_windows_async_alias(monkeypatch) -> None:
         PlaySound=lambda alias, flags: calls.append((alias, flags)),
     )
     monkeypatch.setitem(sys.modules, "winsound", winsound)
-    diagnostics.play_completion_sound()
+    settings.play_completion_sound()
     assert calls == [("SystemAsterisk", 0x10001)]

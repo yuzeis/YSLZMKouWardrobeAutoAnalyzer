@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import YKAApp
-from YKAQR import (
+from YKAExport import (
     QR_KIND_C1_BASE64,
     QR_KIND_COMPRESSED_JSON,
     QRCapacityError,
@@ -276,9 +276,9 @@ def test_persist_wechat_export_then_cleans_capture(tmp_path) -> None:
         "generated_at": "2026-07-21T10:00:00+08:00",
         "persistence": {"state": "final", "path": "report.json"},
     }
-    artifacts = SimpleNamespace(
+    artifacts = YKAApp.ImportArtifacts(
         catalog_id="catalog",
-        codec_id="codec",
+        codec_id=4,
         target_width=261,
         raw_json="[]",
         compressed_json="J1:test",

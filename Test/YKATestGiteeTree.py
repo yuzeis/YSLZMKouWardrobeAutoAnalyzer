@@ -223,10 +223,9 @@ def test_allowlists_explicit_pc_release_files_without_user_files(tmp_path: Path)
     pc_root, android_root, config_path = _fixture_roots(tmp_path)
     allowlisted = (
         "SEA_README.md",
-        "YKAC2.py",
-        "YKADiagnostics.py",
+        "YKASettings.py",
         "YKAExport.py",
-        "YKALanguage.py",
+        "YKATheme.py",
         "DatAnDict/YKAPoolCatalogSEA.json",
         "DatAnDict/legacy/YKAC1Dictionary.json",
         "DatAnDict/legacy/YKACompactCatalog.json",
